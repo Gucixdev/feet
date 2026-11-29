@@ -2,52 +2,110 @@
 
 A terminal and multiplexer whose scrollback is still there tomorrow. The plan is in [ARCHITECTURE.md](ARCHITECTURE.md).
 
-So far there is milestone 1: one pane inside the terminal you already use, with saved history. No splits, no detach
-and no window of its own yet.
+A session has panes side by side and one above the other. It runs in a window of its own or inside the terminal you
+already use, you can leave it and come back, and after the power goes the layout, each pane's history and its
+directory come back.
 
 **The saved history is not encrypted and can hold secrets.** See [Secrets](#secrets).
 
-## Build
+## Install
 
-Linux and Rust 1.89 or newer. The one dependency is `libc`.
+Linux and Rust 1.89 or newer. `./install` builds offline, so the crates have to be in the cargo cache already. The
+window uses [lazyUI-rs](../../lazyUI-rs) from the folder beside `finedistro`; cargo wants that folder to be there
+even for a build without the window.
 
 ```sh
-cargo build --release     # target/release/feet
-cargo test                # add --offline when libc is already downloaded
+./install              # builds with the window, puts feet in ~/.local/bin; the one that was there stays as feet.old
+./install rollback     # undoes the last install
 ```
 
-The tests run feet on real pseudo-terminals, with their own temporary state directories. They need `/bin/sh`,
-`seq`, `yes`, `head`, `sleep`, `stty` and `clear`.
+`BINDIR` picks another folder. Sessions that are running keep the binary they were started with.
 
 ## Use
 
 ```sh
-feet run                            # the session "default", running your $SHELL
-feet run --session work             # another session
-feet run --session work -- htop     # a command in place of the shell
-feet run --no-persist               # reads and saves nothing
+feet window                         # a window: "default", or default-2, ... when that one is shown already
+feet window work                    # a window on the session "work"
+feet reopen                         # after a login: every window that was open, each on its session
+feet attach work                    # the same session inside this terminal; its programs run on after you leave
 feet list                           # name, running or saved, directory
+feet kill work                      # ends the session and its programs; what was saved stays
 feet wipe work                      # removes what is saved for a session
+feet run --session work             # one pane inside this terminal, without a server
+feet window work --no-persist       # reads and saves nothing
 ```
 
-Start a session again and feet prints what was saved, in colour, then a dim `── restored YYYY-MM-DD HH:MM ──` line,
-then starts a new shell in the directory the old one was in (`$HOME` if that directory is gone). One feet at a time
-can run a session. A session name is 1 to 64 of `A-Z a-z 0-9 . _ -` and does not start with `.` or `-`.
+A session name is 1 to 64 of `A-Z a-z 0-9 . _ -` and does not start with `.` or `-`. `feet --help` lists everything.
+
+To get the windows back by themselves under finedesktop, put an executable file with the line `exec feet reopen` into
+`~/.config/finedesktop/autostart/`. This has not been tried together with finedesktop's own session restore.
+
+### Keys in a window
+
+| keys | what they do |
+|---|---|
+| Ctrl+Shift+E, Ctrl+Shift+O | split side by side, one above the other |
+| Alt+arrows | move the focus |
+| Ctrl+Shift+W | close the pane |
+| Ctrl+Shift+C, Ctrl+Shift+V | copy, paste |
+| Shift+PageUp, Shift+PageDown, the wheel | scroll |
+| mouse | focuses, drags borders, selects; the middle button pastes the selection |
+
+### Keys in an attached session
+
+Another terminal cannot tell Ctrl+Shift+letter from Ctrl+letter, so these come after a prefix, Ctrl+B by default.
+
+| after the prefix | what it does |
+|---|---|
+| `e` or `%` | split side by side |
+| `o` or `"` | split one above the other |
+| arrows, Tab | move the focus, focus the next pane |
+| Ctrl+arrows | move a border |
+| `w` or `x` | close the pane |
+| `[` | scroll back (`q` leaves) |
+| `d` | detach |
+| the prefix again | the prefix key itself |
+
+### Search and control
+
+```sh
+feet search error                   # lines with "error" in every pane of every saved session, as session:pane:line: text
+feet panes -s work                  # number, * on the focused one, size, directory, title
+feet split -s work --stacked        # prints the new pane's number
+feet focus -s work 2
+feet send -s work -p 2 --enter 'make'
+feet capture -s work -p 2 --history # the text of a pane
+```
+
+There are no tabs.
+
+## Look and config
+
+Green on black and the bitmap font Misc Fixed 6x13 are built in, so no config file is needed. The one optional file is
+`$XDG_CONFIG_HOME/feet/config`, lines of `key = value` and `#` comments: `background`, `foreground`, `accent`, `dim`,
+`border`, `border_focused`, `selection_fg`, `selection_bg`, `error`, `color0` to `color15`, `font` (a BDF file, by
+default `~/.local/share/fonts/Fixed6x13.bdf`), `shell`, `history_rows`, `history_bytes`, `prefix` (like `C-a`). A bad
+line is reported with its number and skipped.
 
 ## What survives a restart
 
-Saved: the rows that scrolled off, what was on the screen, colours and text attributes, the current directory and the
-title. Not saved: running programs. feet never runs a saved command again.
+Saved: which windows were open and how big, the splits, the rows that scrolled off, what was on each screen, colours
+and text attributes, each pane's directory and title. Not saved: running programs. feet never runs a saved command
+again. A restored pane shows what was saved, a dim `── restored YYYY-MM-DD HH:MM ──` line, and a new shell in the
+directory the old one was in (`$HOME` if that directory is gone).
+
+**Where** a window sits on the screen is decided by the compositor, so `feet reopen` can open windows in another
+order. Putting them back in place needs work in finedesktop.
 
 | event | what you get back |
 |---|---|
-| the program ends, the terminal is closed, reboot | everything |
+| the program ends, the window or terminal is closed, reboot | everything |
 | feet crashes or is killed | everything that scrolled off; the screen as it was up to 200 ms before |
 | power cut | all but about the last second |
 
-Each session keeps at most 50 000 stored rows and 64 MiB; the oldest go first, up to 5000 at a time. A line that
-repeats three or more times in a row is stored once and comes back with `(repeated N times)` under it; a run of blank
-lines comes back as one.
+Each pane keeps at most 50 000 stored rows and 64 MiB; the oldest go first, up to 5000 at a time. A line that repeats
+three or more times in a row is stored once and comes back with `(repeated N times)` under it; a run of blank lines
+comes back as one. Lines are rewrapped when the width changes.
 
 ## What clearing erases
 
@@ -58,8 +116,8 @@ lines comes back as one.
 | `reset` | kept; what was on the screen is gone |
 | full-screen programs (vim, htop, less) | what they show is never saved |
 
-In this milestone the terminal around feet gets the program's output unchanged and keeps its own scrollback by its
-own rules, so what you can scroll up to there may differ from what feet saved and restores.
+With `feet run` the terminal around feet gets the program's output unchanged and keeps its own scrollback by its own
+rules, so what you can scroll up to there may differ from what feet saved and restores.
 
 ## Secrets
 
@@ -72,14 +130,26 @@ a secure erase. Use `--no-persist` for work that must leave no trace in feet.
 If saving fails (a full disk, for one), feet says so, stops saving and goes on running the program. What is on disk
 then may be old and may still hold text you cleared afterwards.
 
-## Limits of this milestone
+## Limits
 
-- There is no server: closing the terminal ends the program in the pane. What it showed is saved.
-- Rows are kept as they were written; nothing is rewrapped after a resize.
+- The window is drawn by the CPU into shared memory (`wl_shm`). There is no GPU path yet. One measurement (release
+  build): a full repaint of 320x83 cells at 1920x1080 took 8 ms in the median and 10 ms at worst.
+- Tried as a window in a virtual machine under finedesktop, with software rendering. Not tried on a real desktop with
+  its own graphics driver.
 - Character widths come from a table made from Unicode 16.0. Combining characters are kept, but emoji built from
   several code points may take a different width than in the terminal around feet.
-- Saving slows down bulk output. One measurement (release build, btrfs): a million short lines took 3.2 s saved and
-  0.4 s with `--no-persist`, with the output thrown away.
+- Saving slows down bulk output. One measurement from the first version (`feet run`, release build, btrfs): a million
+  short lines took 3.2 s saved and 0.4 s with `--no-persist`, with the output thrown away.
+
+## Tests
+
+```sh
+cargo test --offline                      # core: libc only
+cargo test --offline --features window    # with the window, against a stand-in compositor
+```
+
+They run feet on real pseudo-terminals with their own temporary state, runtime and config directories, and never
+connect to the running desktop. They need `/bin/sh`, `seq`, `yes`, `head`, `sleep`, `stty`, `clear` and `xkbcli`.
 
 ## Licence
 

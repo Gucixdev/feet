@@ -1,4 +1,5 @@
-//! The system calls: pseudo-terminals, the child process, the terminal outside, signals and the clock.
+//! The system calls: pseudo-terminals, the child process, the terminal outside, signals, the clock, and who is
+//! at the other end of a socket.
 //! All `unsafe` in feet is in this file.
 
 use std::fs::{File, OpenOptions};
@@ -195,6 +196,43 @@ pub fn resized() -> bool {
 
 pub fn told_to_end() -> bool {
     TOLD_TO_END.load(Ordering::Relaxed)
+}
+
+/// The user this process runs as.
+pub fn uid() -> u32 {
+    // SAFETY: geteuid takes nothing and cannot fail.
+    unsafe { libc::geteuid() }
+}
+
+/// The user at the other end of a Unix socket, as the kernel saw it when the connection was made.
+pub fn peer_uid(socket: &impl AsRawFd) -> io::Result<u32> {
+    let mut who = libc::ucred { pid: 0, uid: u32::MAX, gid: u32::MAX };
+    let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+    // SAFETY: SO_PEERCRED writes at most `len` bytes, one ucred, through the pointer; both pointers are valid for
+    // the whole call.
+    check(unsafe {
+        let value = std::ptr::from_mut(&mut who).cast();
+        libc::getsockopt(socket.as_raw_fd(), libc::SOL_SOCKET, libc::SO_PEERCRED, value, &mut len)
+    })?;
+    Ok(who.uid)
+}
+
+/// Leaves the session and with it the terminal this process was started from: what happens to that terminal
+/// no longer reaches it. A process that leads a group already stays where it is.
+pub fn leave_terminal() {
+    // SAFETY: setsid takes nothing; its one failure changes nothing.
+    unsafe { libc::setsid() };
+}
+
+/// Lets go of what this process was started with: /dev/null takes the place of standard input and output, and
+/// `log` that of standard error.
+pub fn detach_stdio(log: &File) -> io::Result<()> {
+    let null = OpenOptions::new().read(true).write(true).open("/dev/null")?;
+    for (fd, to) in [(0, &null), (1, &null), (2, log)] {
+        // SAFETY: both arguments are descriptors; dup2 replaces `fd` in one step and takes no pointers.
+        check(unsafe { libc::dup2(to.as_raw_fd(), fd) })?;
+    }
+    Ok(())
 }
 
 /// The local time as `YYYY-MM-DD HH:MM`.

@@ -2,9 +2,9 @@
 //!
 //! ```text
 //! <root>/sessions/<name>/lock               held by the feet that runs the session
-//! <root>/sessions/<name>/layout             directory and title
-//! <root>/sessions/<name>/panes/0/history.N  segments, appended to; N grows
-//! <root>/sessions/<name>/panes/0/screen     what has not scrolled off yet
+//! <root>/sessions/<name>/layout             the tree of splits; directory and title of each pane
+//! <root>/sessions/<name>/panes/ID/history.N segments, appended to; N grows
+//! <root>/sessions/<name>/panes/ID/screen    what has not scrolled off yet
 //! ```
 //!
 //! Numbers are little-endian. A segment is a header (magic, version, number of its first row, checksum) and
@@ -19,13 +19,16 @@
 //! next row to enter the history. A history that goes further than that has taken rows from the top of the
 //! snapshot, and loading drops them there, so no row is lost or shown twice.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::fs::{self, DirBuilder, File, OpenOptions, Permissions, TryLockError};
 use std::io::{self, Read, Write};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::{DirBuilderExt, FileExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
+use crate::config::MOST_ROWS;
+use crate::layout::{Axis, Node};
 use crate::vt::grid::{Cell, Color, Row, Style, DIM, SPACER};
 use crate::vt::width::width;
 
@@ -37,6 +40,11 @@ const VERSION: u32 = 1;
 const SEGMENT_MAGIC: &[u8; 4] = b"FTHS";
 const SCREEN_MAGIC: &[u8; 4] = b"FTSC";
 const LAYOUT_MAGIC: &[u8; 4] = b"FTLO";
+/// Version 1 of the layout, written before there were splits, is still read.
+const LAYOUT_VERSION: u32 = 2;
+/// Panes in one session. Their ids stay below `MAX_ID`.
+pub const MAX_PANES: usize = 64;
+const MAX_ID: u32 = 1 << 24;
 const SEGMENT_HEADER: usize = 20;
 const SLOT: usize = 8;
 /// A segment is full at this many records or bytes.
@@ -56,6 +64,22 @@ const MAX_PENDING: usize = 1 << 20;
 pub struct Layout {
     pub dir: Option<PathBuf>,
     pub title: String,
+}
+
+/// The layout of a whole session: how its panes are split, which has the focus, and what each one was.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SessionLayout {
+    pub root: Node,
+    pub focus: u32,
+    /// The id the next new pane gets.
+    pub next_id: u32,
+    pub panes: BTreeMap<u32, Layout>,
+}
+
+impl SessionLayout {
+    pub fn single(id: u32, pane: Layout) -> SessionLayout {
+        SessionLayout { root: Node::Pane(id), focus: id, next_id: id + 1, panes: BTreeMap::from([(id, pane)]) }
+    }
 }
 
 /// One saved row, and how many times in a row it came.
@@ -111,12 +135,71 @@ fn session_dir(root: &Path, name: &str) -> io::Result<PathBuf> {
     }
 }
 
-/// Reads a session without changing anything. What is damaged or missing is left out.
+/// Reads a session without changing anything: the pane that had the focus. What is damaged or missing is left
+/// out.
 pub fn load(root: &Path, name: &str) -> io::Result<Saved> {
     let dir = session_dir(root, name)?;
-    let pane = read_pane(&dir.join("panes/0"))?;
     let layout = read_layout(&dir.join("layout"))?;
-    Ok(Saved { history: newest(pane.segments), screen: pane.screen, layout })
+    let id = match &layout {
+        Some(layout) => layout.focus,
+        None => pane_ids(&dir)?.first().copied().unwrap_or(0),
+    };
+    let pane = read_pane(&pane_dir(&dir, id))?;
+    let info = layout.and_then(|mut l| l.panes.remove(&id));
+    Ok(Saved { history: newest(pane.segments, MOST_ROWS), screen: pane.screen, layout: info })
+}
+
+/// What was saved of one pane of a session, without changing anything.
+pub fn load_pane(root: &Path, name: &str, id: u32) -> io::Result<Saved> {
+    let pane = read_pane(&pane_dir(&session_dir(root, name)?, id))?;
+    Ok(Saved { history: newest(pane.segments, MOST_ROWS), screen: pane.screen, layout: None })
+}
+
+/// The saved layout of a session. When the file is damaged or missing but panes were saved, one is made that
+/// shows them all side by side.
+pub fn session_layout(root: &Path, name: &str) -> io::Result<Option<SessionLayout>> {
+    Ok(read_or_rebuild(&session_dir(root, name)?)?.0)
+}
+
+fn pane_dir(session: &Path, id: u32) -> PathBuf {
+    session.join("panes").join(id.to_string())
+}
+
+/// The ids of the panes that have a directory.
+fn pane_ids(session: &Path) -> io::Result<Vec<u32>> {
+    let entries = match fs::read_dir(session.join("panes")) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        entries => entries?,
+    };
+    let mut ids = Vec::new();
+    for entry in entries {
+        let name = entry?.file_name();
+        let id = name.to_str().and_then(|n| n.parse::<u32>().ok().filter(|id| id.to_string() == n));
+        ids.extend(id.filter(|&id| id < MAX_ID));
+    }
+    ids.sort_unstable();
+    Ok(ids)
+}
+
+/// The layout, and whether it is the one that was written.
+fn read_or_rebuild(session: &Path) -> io::Result<(Option<SessionLayout>, bool)> {
+    if let Some(layout) = read_layout(&session.join("layout"))? {
+        return Ok((Some(layout), true));
+    }
+    let mut held = Vec::new();
+    for id in pane_ids(session)? {
+        let pane = read_pane(&pane_dir(session, id))?;
+        if !pane.screen.is_empty() || pane.segments.iter().any(|s| !s.records.is_empty()) {
+            held.push(id);
+        }
+    }
+    held.truncate(MAX_PANES);
+    let Some((&first, rest)) = held.split_first() else { return Ok((None, false)) };
+    let root =
+        rest.iter().fold(Node::Pane(first), |tree, &id| Node::split(Axis::SideBySide, tree, Node::Pane(id)));
+    let next_id = held.iter().max().map_or(0, |id| id + 1);
+    let panes = held.iter().map(|&id| (id, Layout::default())).collect();
+    Ok((Some(SessionLayout { root, focus: first, next_id, panes }), false))
 }
 
 pub fn list(root: &Path) -> io::Result<Vec<Entry>> {
@@ -134,7 +217,8 @@ pub fn list(root: &Path) -> io::Result<Vec<Entry>> {
         // A shared lock, so that two lists do not take each other for a running session.
         let running = File::open(entry.path().join("lock"))
             .is_ok_and(|lock| matches!(lock.try_lock_shared(), Err(TryLockError::WouldBlock)));
-        let dir = read_layout(&entry.path().join("layout")).ok().flatten().and_then(|l| l.dir);
+        let layout = read_layout(&entry.path().join("layout")).ok().flatten();
+        let dir = layout.and_then(|mut l| l.panes.remove(&l.focus)?.dir);
         sessions.push(Entry { name, running, dir });
     }
     sessions.sort_by(|a, b| a.name.cmp(&b.name));
@@ -148,7 +232,60 @@ pub fn wipe(root: &Path, name: &str) -> io::Result<()> {
         return Err(io::Error::new(io::ErrorKind::NotFound, format!("no saved session {name:?}")));
     }
     let _lock = lock(&dir, name)?;
-    fs::remove_dir_all(dir)
+    fs::remove_dir_all(dir)?;
+    forget_window(root, name)
+}
+
+// The windows that are open, each a file named after its session that holds its size: `WIDTH HEIGHT`.
+
+fn window_file(root: &Path, name: &str) -> io::Result<PathBuf> {
+    match valid_name(name) {
+        true => Ok(root.join("windows").join(name)),
+        false => Err(io::Error::new(io::ErrorKind::InvalidInput, format!("bad session name {name:?}"))),
+    }
+}
+
+/// Notes that a window shows this session, at this size in the compositor's units.
+pub fn save_window(root: &Path, name: &str, size: (u32, u32)) -> io::Result<()> {
+    let path = window_file(root, name)?;
+    make_dir(&root.join("windows"))?;
+    // The name of the temporary file starts with a dot, which a session's name cannot.
+    let temporary = root.join("windows").join(format!(".{name}"));
+    let mut file = create_private(&temporary)?;
+    writeln!(file, "{} {}", size.0, size.1)?;
+    file.sync_all()?;
+    fs::rename(&temporary, &path)?;
+    sync_dir(&root.join("windows"))
+}
+
+pub fn forget_window(root: &Path, name: &str) -> io::Result<()> {
+    remove(&window_file(root, name)?)
+}
+
+/// The size a window of this session had, if it is noted.
+pub fn window_size(root: &Path, name: &str) -> Option<(u32, u32)> {
+    let bytes = read_file(&window_file(root, name).ok()?, 32).ok()??;
+    let (width, height) = std::str::from_utf8(&bytes).ok()?.trim_end().split_once(' ')?;
+    let side = |s: &str| s.parse::<u32>().ok().filter(|n| (1..=16384).contains(n));
+    Some((side(width)?, side(height)?))
+}
+
+/// The sessions that had a window open, in the order of their names.
+pub fn windows(root: &Path) -> io::Result<Vec<String>> {
+    let entries = match fs::read_dir(root.join("windows")) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        entries => entries?,
+    };
+    let mut names = Vec::new();
+    for entry in entries {
+        if let Ok(name) = entry?.file_name().into_string() {
+            if valid_name(&name) {
+                names.push(name);
+            }
+        }
+    }
+    names.sort();
+    Ok(names)
 }
 
 fn lock(dir: &Path, name: &str) -> io::Result<File> {
@@ -200,51 +337,80 @@ struct Segment {
     bytes: u64,
 }
 
-/// A session opened for writing. It stays locked as long as this lives.
-pub struct Store {
-    session: PathBuf,
-    pane: PathBuf,
-    _lock: File,
-    segments: VecDeque<Segment>,
-    /// The last of `segments`, if rows can still be added to it.
-    open: Option<File>,
-    tail: Option<Tail>,
-    /// Pushed and not written yet: repeats of the tail, then new records.
-    repeats: u32,
-    pending: Vec<Record>,
-    pending_bytes: usize,
-    /// The number of the next row to be written.
-    next_row: u64,
-    unsynced: bool,
-    dir_unsynced: bool,
-    /// What the files hold, so that they are not replaced by the same.
-    screen: Vec<u8>,
-    layout: Vec<u8>,
+/// A session opened for writing. It stays locked as long as this, or one of its panes, lives.
+pub struct Session {
+    dir: PathBuf,
+    name: String,
+    lock: Arc<File>,
+    max_rows: usize,
+    max_bytes: u64,
+    /// What the layout file holds, so that it is not replaced by the same.
+    written: Vec<u8>,
 }
 
-impl Store {
-    /// Locks the session, creating it if need be, and returns what it holds. Damaged ends are cut off.
-    pub fn open(root: &Path, name: &str) -> io::Result<(Store, Saved)> {
-        let session = session_dir(root, name)?;
-        let pane_dir = session.join("panes/0");
-        for dir in [root, &root.join("sessions"), &session, &session.join("panes"), &pane_dir] {
+impl Session {
+    /// Locks the session, creating it if need be.
+    pub fn open(root: &Path, name: &str) -> io::Result<Session> {
+        let dir = session_dir(root, name)?;
+        for dir in [root, &root.join("sessions"), &dir, &dir.join("panes")] {
             make_dir(dir)?;
             fs::set_permissions(dir, Permissions::from_mode(0o700))?;
         }
-        let lock = lock(&session, name)?;
-        remove(&session.join("layout.tmp"))?;
-        remove(&pane_dir.join("screen.tmp"))?;
-        let pane = read_pane(&pane_dir)?;
+        let lock = Arc::new(lock(&dir, name)?);
+        remove(&dir.join("layout.tmp"))?;
+        let name = name.to_string();
+        Ok(Session { dir, name, lock, max_rows: MAX_ROWS, max_bytes: MAX_BYTES, written: Vec::new() })
+    }
+
+    /// The history limits of the panes opened from now on.
+    pub fn set_limits(&mut self, rows: usize, bytes: u64) {
+        (self.max_rows, self.max_bytes) = (rows.max(1), bytes);
+    }
+
+    /// The saved layout, as `session_layout` gives it. What is saved of panes that a good layout does not name
+    /// is removed: nothing can show it any more.
+    pub fn layout(&mut self) -> io::Result<Option<SessionLayout>> {
+        let (layout, as_written) = read_or_rebuild(&self.dir)?;
+        if let (Some(layout), true) = (&layout, as_written) {
+            for id in pane_ids(&self.dir)? {
+                if !layout.panes.contains_key(&id) {
+                    self.remove_pane(id)?;
+                }
+            }
+        }
+        Ok(layout)
+    }
+
+    pub fn write_layout(&mut self, layout: &SessionLayout) -> io::Result<()> {
+        write_layout_file(&self.dir, &mut self.written, layout)
+    }
+
+    pub fn remove_pane(&mut self, id: u32) -> io::Result<()> {
+        match fs::remove_dir_all(pane_dir(&self.dir, id)) {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
+            _ => sync_dir(&self.dir.join("panes")),
+        }
+    }
+
+    /// Opens a pane for writing and returns what it holds. Damaged ends are cut off.
+    pub fn pane(&self, id: u32) -> io::Result<(Store, Saved)> {
+        let dir = pane_dir(&self.dir, id);
+        make_dir(&dir)?;
+        fs::set_permissions(&dir, Permissions::from_mode(0o700))?;
+        remove(&dir.join("screen.tmp"))?;
+        let pane = read_pane(&dir)?;
         // What cannot be read as a segment holds no rows.
         for path in &pane.unreadable {
             remove(path)?;
         }
-        let layout = read_layout(&session.join("layout"))?;
 
         let mut store = Store {
-            session,
-            pane: pane_dir,
-            _lock: lock,
+            session: self.dir.clone(),
+            pane: dir,
+            id,
+            _lock: Arc::clone(&self.lock),
+            max_rows: self.max_rows,
+            max_bytes: self.max_bytes,
             segments: VecDeque::new(),
             open: None,
             tail: None,
@@ -274,8 +440,61 @@ impl Store {
                 });
             }
         }
-        let history = newest(pane.segments);
-        Ok((store, Saved { history, screen: pane.screen, layout }))
+        let history = newest(pane.segments, self.max_rows);
+        Ok((store, Saved { history, screen: pane.screen, layout: None }))
+    }
+
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+}
+
+/// One pane opened for writing. Its session stays locked as long as this lives.
+pub struct Store {
+    session: PathBuf,
+    pane: PathBuf,
+    id: u32,
+    _lock: Arc<File>,
+    max_rows: usize,
+    max_bytes: u64,
+    segments: VecDeque<Segment>,
+    /// The last of `segments`, if rows can still be added to it.
+    open: Option<File>,
+    tail: Option<Tail>,
+    /// Pushed and not written yet: repeats of the tail, then new records.
+    repeats: u32,
+    pending: Vec<Record>,
+    pending_bytes: usize,
+    /// The number of the next row to be written.
+    next_row: u64,
+    unsynced: bool,
+    dir_unsynced: bool,
+    /// What the files hold, so that they are not replaced by the same.
+    screen: Vec<u8>,
+    layout: Vec<u8>,
+}
+
+impl Store {
+    /// Opens a session that has one pane, creating it if need be, and returns what it holds.
+    pub fn open(root: &Path, name: &str) -> io::Result<(Store, Saved)> {
+        let mut session = Session::open(root, name)?;
+        let layout = session.layout()?;
+        let panes = layout.as_ref().map_or(0, |l| l.root.panes().len());
+        if panes > 1 {
+            let text =
+                format!("session {name:?} has {panes} panes, which `run` cannot show; use `feet attach {name}`");
+            return Err(io::Error::new(io::ErrorKind::Unsupported, text));
+        }
+        let id = layout.as_ref().map_or(0, |l| l.focus);
+        let (store, mut saved) = session.pane(id)?;
+        // A layout that had to be made up says nothing about the pane.
+        saved.layout = read_layout(&store.session.join("layout"))?.and_then(|mut l| l.panes.remove(&id));
+        Ok((store, saved))
+    }
+
+    /// The history limits from now on.
+    pub fn set_limits(&mut self, rows: usize, bytes: u64) {
+        (self.max_rows, self.max_bytes) = (rows.max(1), bytes);
     }
 
     fn segment_path(&self, number: u64) -> PathBuf {
@@ -323,7 +542,10 @@ impl Store {
     }
 
     fn append(&mut self, record: Record) -> io::Result<()> {
-        let full = self.segments.back().is_some_and(|s| s.records >= SEGMENT_RECORDS || s.bytes >= SEGMENT_BYTES);
+        // With low limits the segments are smaller, so that dropping the oldest one does not drop most.
+        let (records, bytes) =
+            (SEGMENT_RECORDS.min(self.max_rows / 10).max(1), SEGMENT_BYTES.min(self.max_bytes / 16));
+        let full = self.segments.back().is_some_and(|s| s.records >= records || s.bytes >= bytes);
         if full || self.open.is_none() {
             self.start_segment()?;
         }
@@ -370,8 +592,8 @@ impl Store {
 
     fn enforce_limits(&mut self) -> io::Result<()> {
         while self.segments.len() > 1
-            && (self.segments.iter().map(|s| s.records).sum::<usize>() > MAX_ROWS
-                || self.segments.iter().map(|s| s.bytes).sum::<u64>() > MAX_BYTES)
+            && (self.segments.iter().map(|s| s.records).sum::<usize>() > self.max_rows
+                || self.segments.iter().map(|s| s.bytes).sum::<u64>() > self.max_bytes)
         {
             if let Some(oldest) = self.segments.pop_front() {
                 remove(&self.segment_path(oldest.number))?;
@@ -415,7 +637,7 @@ impl Store {
         for row in rows {
             put_bytes(&mut payload, &encode_row(row));
         }
-        let block = block(SCREEN_MAGIC, &payload);
+        let block = block_of(SCREEN_MAGIC, VERSION, &payload);
         if block != self.screen {
             replace(&self.pane.join("screen"), &block)?;
             self.screen = block;
@@ -423,19 +645,10 @@ impl Store {
         Ok(())
     }
 
+    /// For a session whose only pane this is.
     pub fn write_layout(&mut self, layout: &Layout) -> io::Result<()> {
-        let mut payload = Vec::new();
-        // One pane, number 0.
-        payload.extend_from_slice(&1u32.to_le_bytes());
-        payload.extend_from_slice(&0u32.to_le_bytes());
-        put_bytes(&mut payload, layout.dir.as_deref().map_or(&[], |d| d.as_os_str().as_bytes()));
-        put_bytes(&mut payload, layout.title.as_bytes());
-        let block = block(LAYOUT_MAGIC, &payload);
-        if block != self.layout {
-            replace(&self.session.join("layout"), &block)?;
-            self.layout = block;
-        }
-        Ok(())
+        let layout = SessionLayout::single(self.id, layout.clone());
+        write_layout_file(&self.session, &mut self.layout, &layout)
     }
 
     pub fn needs_sync(&self) -> bool {
@@ -461,7 +674,7 @@ impl Store {
     /// The history as it now is.
     pub fn history(&mut self) -> io::Result<Vec<Record>> {
         self.flush()?;
-        Ok(newest(read_pane(&self.pane)?.segments))
+        Ok(newest(read_pane(&self.pane)?.segments, self.max_rows))
     }
 }
 
@@ -629,16 +842,16 @@ fn count_slot(record_check: u32, count: u32, slot: u64) -> [u8; SLOT] {
     bytes
 }
 
-/// The newest `MAX_ROWS` records.
-fn newest(segments: Vec<ReadSegment>) -> Vec<Record> {
+/// The newest `most` records.
+fn newest(segments: Vec<ReadSegment>, most: usize) -> Vec<Record> {
     let total: usize = segments.iter().map(|s| s.records.len()).sum();
-    segments.into_iter().flat_map(|s| s.records).skip(total.saturating_sub(MAX_ROWS)).collect()
+    segments.into_iter().flat_map(|s| s.records).skip(total.saturating_sub(most)).collect()
 }
 
 /// The number of the next history row at the time of the snapshot, and the snapshot's rows.
 fn read_screen(path: &Path) -> io::Result<Option<(u64, Vec<Row>)>> {
     let Some(bytes) = read_file(path, MAX_BLOCK_FILE)? else { return Ok(None) };
-    Ok(unblock(SCREEN_MAGIC, &bytes).and_then(|payload| {
+    Ok(unblock_of(SCREEN_MAGIC, VERSION, &bytes).and_then(|payload| {
         let mut input = Input(payload);
         let next_row = input.u64()?;
         let count = (input.u32()? as usize).min(MAX_SCREEN_ROWS);
@@ -647,22 +860,90 @@ fn read_screen(path: &Path) -> io::Result<Option<(u64, Vec<Row>)>> {
     }))
 }
 
-fn read_layout(path: &Path) -> io::Result<Option<Layout>> {
-    let Some(bytes) = read_file(path, MAX_BLOCK_FILE)? else { return Ok(None) };
-    Ok(unblock(LAYOUT_MAGIC, &bytes).and_then(|payload| {
-        let mut input = Input(payload);
-        let (panes, pane) = (input.u32()?, input.u32()?);
-        let dir = input.bytes()?;
-        let title = String::from_utf8_lossy(input.bytes()?);
-        if (panes, pane) != (1, 0) {
-            return None;
+fn write_layout_file(session: &Path, written: &mut Vec<u8>, layout: &SessionLayout) -> io::Result<()> {
+    let mut payload = Vec::new();
+    payload.extend_from_slice(&layout.focus.to_le_bytes());
+    payload.extend_from_slice(&layout.next_id.to_le_bytes());
+    put_node(&mut payload, &layout.root, &layout.panes);
+    let block = block_of(LAYOUT_MAGIC, LAYOUT_VERSION, &payload);
+    if block != *written {
+        replace(&session.join("layout"), &block)?;
+        *written = block;
+    }
+    Ok(())
+}
+
+/// A pane is a 0, its id, directory and title; a split is a 1, its axis, its share and its two children.
+fn put_node(out: &mut Vec<u8>, node: &Node, panes: &BTreeMap<u32, Layout>) {
+    match node {
+        Node::Pane(id) => {
+            let pane = panes.get(id);
+            out.push(0);
+            out.extend_from_slice(&id.to_le_bytes());
+            let dir = pane.and_then(|p| p.dir.as_deref());
+            put_bytes(out, dir.map_or(&[], |d| d.as_os_str().as_bytes()));
+            put_bytes(out, pane.map_or("", |p| &p.title).as_bytes());
         }
-        let dir = PathBuf::from(std::ffi::OsString::from_vec(dir.to_vec()));
-        Some(Layout {
-            dir: dir.is_absolute().then_some(dir),
-            title: title.chars().filter(|c| !c.is_control()).take(MAX_TITLE).collect(),
-        })
-    }))
+        Node::Split { axis, share, children } => {
+            out.extend_from_slice(&[1, u8::from(*axis == Axis::Stacked)]);
+            out.extend_from_slice(&share.to_le_bytes());
+            put_node(out, &children.0, panes);
+            put_node(out, &children.1, panes);
+        }
+    }
+}
+
+fn read_node(input: &mut Input, panes: &mut BTreeMap<u32, Layout>, depth: usize) -> Option<Node> {
+    match input.take(1)?[0] {
+        0 => {
+            let id = input.u32()?;
+            let pane = read_pane_info(input)?;
+            let fresh = id < MAX_ID && panes.len() < MAX_PANES && panes.insert(id, pane).is_none();
+            fresh.then_some(Node::Pane(id))
+        }
+        1 if depth < MAX_PANES => {
+            let axis = match input.take(1)?[0] {
+                0 => Axis::SideBySide,
+                1 => Axis::Stacked,
+                _ => return None,
+            };
+            let share = u16::from_le_bytes(input.array()?);
+            let first = read_node(input, panes, depth + 1)?;
+            let second = read_node(input, panes, depth + 1)?;
+            Some(Node::Split { axis, share, children: Box::new((first, second)) })
+        }
+        _ => None,
+    }
+}
+
+fn read_pane_info(input: &mut Input) -> Option<Layout> {
+    let dir = PathBuf::from(std::ffi::OsString::from_vec(input.bytes()?.to_vec()));
+    let title = String::from_utf8_lossy(input.bytes()?);
+    Some(Layout {
+        dir: dir.is_absolute().then_some(dir),
+        title: title.chars().filter(|c| !c.is_control()).take(MAX_TITLE).collect(),
+    })
+}
+
+fn read_layout(path: &Path) -> io::Result<Option<SessionLayout>> {
+    let Some(bytes) = read_file(path, MAX_BLOCK_FILE)? else { return Ok(None) };
+    Ok(parse_layout(&bytes))
+}
+
+fn parse_layout(bytes: &[u8]) -> Option<SessionLayout> {
+    if let Some(payload) = unblock_of(LAYOUT_MAGIC, 1, bytes) {
+        // Version 1: one pane, number 0.
+        let mut input = Input(payload);
+        let one = (input.u32()?, input.u32()?) == (1, 0);
+        return one.then_some(SessionLayout::single(0, read_pane_info(&mut input)?));
+    }
+    let mut input = Input(unblock_of(LAYOUT_MAGIC, LAYOUT_VERSION, bytes)?);
+    let (focus, next_id) = (input.u32()?, input.u32()?);
+    let mut panes = BTreeMap::new();
+    let root = read_node(&mut input, &mut panes, 0)?;
+    let past_all = panes.keys().next_back()? + 1;
+    let focus = if panes.contains_key(&focus) { focus } else { root.panes()[0] };
+    Some(SessionLayout { root, focus, next_id: next_id.clamp(past_all, MAX_ID), panes })
 }
 
 // Encoding.
@@ -673,20 +954,20 @@ fn checksum(parts: &[&[u8]]) -> u32 {
 }
 
 /// A whole file: magic, version, length, checksum, payload.
-fn block(magic: &[u8; 4], payload: &[u8]) -> Vec<u8> {
+fn block_of(magic: &[u8; 4], version: u32, payload: &[u8]) -> Vec<u8> {
     let len = (payload.len() as u32).to_le_bytes();
     let mut out = Vec::with_capacity(payload.len() + 16);
     out.extend_from_slice(magic);
-    out.extend_from_slice(&VERSION.to_le_bytes());
+    out.extend_from_slice(&version.to_le_bytes());
     out.extend_from_slice(&len);
     out.extend_from_slice(&checksum(&[&len, payload]).to_le_bytes());
     out.extend_from_slice(payload);
     out
 }
 
-fn unblock<'a>(magic: &[u8; 4], bytes: &'a [u8]) -> Option<&'a [u8]> {
+fn unblock_of<'a>(magic: &[u8; 4], version: u32, bytes: &'a [u8]) -> Option<&'a [u8]> {
     let mut input = Input(bytes);
-    if input.take(4)? != magic || input.u32()? != VERSION {
+    if input.take(4)? != magic || input.u32()? != version {
         return None;
     }
     let len = input.u32()?;
@@ -695,35 +976,35 @@ fn unblock<'a>(magic: &[u8; 4], bytes: &'a [u8]) -> Option<&'a [u8]> {
     (check == checksum(&[&len.to_le_bytes(), payload])).then_some(payload)
 }
 
-fn put_bytes(out: &mut Vec<u8>, bytes: &[u8]) {
+pub(crate) fn put_bytes(out: &mut Vec<u8>, bytes: &[u8]) {
     out.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
     out.extend_from_slice(bytes);
 }
 
 /// Bytes still to be read. Every read says no rather than going past the end.
-struct Input<'a>(&'a [u8]);
+pub(crate) struct Input<'a>(pub(crate) &'a [u8]);
 
 impl<'a> Input<'a> {
-    fn take(&mut self, n: usize) -> Option<&'a [u8]> {
+    pub(crate) fn take(&mut self, n: usize) -> Option<&'a [u8]> {
         let (taken, rest) = self.0.split_at_checked(n)?;
         self.0 = rest;
         Some(taken)
     }
 
-    fn array<const N: usize>(&mut self) -> Option<[u8; N]> {
+    pub(crate) fn array<const N: usize>(&mut self) -> Option<[u8; N]> {
         self.take(N)?.try_into().ok()
     }
 
-    fn u32(&mut self) -> Option<u32> {
+    pub(crate) fn u32(&mut self) -> Option<u32> {
         self.array().map(u32::from_le_bytes)
     }
 
-    fn u64(&mut self) -> Option<u64> {
+    pub(crate) fn u64(&mut self) -> Option<u64> {
         self.array().map(u64::from_le_bytes)
     }
 
     /// A length and that many bytes.
-    fn bytes(&mut self) -> Option<&'a [u8]> {
+    pub(crate) fn bytes(&mut self) -> Option<&'a [u8]> {
         let len = self.u32()?;
         self.take(len as usize)
     }
@@ -748,7 +1029,7 @@ fn color(code: u32) -> Color {
 
 /// A flag byte (1: wraps), then runs of one style: foreground, background, attributes, text. Blank cells at the
 /// end are left out, and equal rows give equal bytes.
-fn encode_row(row: &Row) -> Vec<u8> {
+pub(crate) fn encode_row(row: &Row) -> Vec<u8> {
     let mut out = vec![u8::from(row.wraps)];
     let cells = row.trimmed();
     let cells = &cells[..cells.len().min(MAX_CELLS)];
@@ -775,7 +1056,7 @@ fn encode_row(row: &Row) -> Vec<u8> {
 }
 
 /// Takes any bytes. No control character gets into a cell: restored rows are written to a real terminal.
-fn decode_row(data: &[u8]) -> Row {
+pub(crate) fn decode_row(data: &[u8]) -> Row {
     let mut input = Input(data);
     let mut row = Row { wraps: input.take(1).is_some_and(|f| f[0] & 1 != 0), ..Row::default() };
     while let Some((style, text)) = read_run(&mut input) {
@@ -808,4 +1089,50 @@ fn read_run<'a>(input: &mut Input<'a>) -> Option<(Style, &'a [u8])> {
     let bg = color(input.u32()?);
     let attrs = u16::from_le_bytes(input.array()?);
     Some((Style { fg, bg, attrs }, input.bytes()?))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_layout_from_before_there_were_splits_is_still_read() {
+        let mut payload = Vec::new();
+        payload.extend_from_slice(&1u32.to_le_bytes());
+        payload.extend_from_slice(&0u32.to_le_bytes());
+        put_bytes(&mut payload, b"/old/place");
+        put_bytes(&mut payload, b"old title");
+        let want = Layout { dir: Some("/old/place".into()), title: "old title".into() };
+        assert_eq!(parse_layout(&block_of(LAYOUT_MAGIC, 1, &payload)), Some(SessionLayout::single(0, want)));
+    }
+
+    #[test]
+    fn a_tree_of_panes_reads_back_and_nonsense_is_refused() {
+        let root =
+            Node::split(Axis::SideBySide, Node::Pane(3), Node::split(Axis::Stacked, Node::Pane(5), Node::Pane(9)));
+        let panes = BTreeMap::from([
+            (3, Layout { dir: Some("/a".into()), title: "one".into() }),
+            (5, Layout::default()),
+            (9, Layout { dir: None, title: "three".into() }),
+        ]);
+        let layout = SessionLayout { root, focus: 5, next_id: 12, panes };
+        let mut payload = Vec::new();
+        payload.extend_from_slice(&layout.focus.to_le_bytes());
+        payload.extend_from_slice(&layout.next_id.to_le_bytes());
+        put_node(&mut payload, &layout.root, &layout.panes);
+        assert_eq!(parse_layout(&block_of(LAYOUT_MAGIC, 2, &payload)), Some(layout));
+        // Cut anywhere, or nested without end, or with one pane twice: refused, never a panic.
+        for len in 0..payload.len() {
+            assert_eq!(parse_layout(&block_of(LAYOUT_MAGIC, 2, &payload[..len])), None, "{len}");
+        }
+        let mut deep = vec![0; 8];
+        for _ in 0..100_000 {
+            deep.extend_from_slice(&[1, 0, 0, 128]);
+        }
+        assert_eq!(parse_layout(&block_of(LAYOUT_MAGIC, 2, &deep)), None);
+        let twice = Node::split(Axis::Stacked, Node::Pane(1), Node::Pane(1));
+        let mut payload = vec![0; 8];
+        put_node(&mut payload, &twice, &BTreeMap::new());
+        assert_eq!(parse_layout(&block_of(LAYOUT_MAGIC, 2, &payload)), None);
+    }
 }

@@ -1,0 +1,75 @@
+#!/bin/sh
+# install - build feet with its window and put it into $BINDIR.
+#
+#   ./install            build the release binary and put it at $BINDIR/feet; the one that was there is kept as
+#                        feet.old. Run again with nothing new, it changes nothing.
+#   ./install rollback   undo the last install: put feet.old back, or take feet away when there was none before.
+#                        The one taken back is kept as feet.rolled-back.
+#
+# Sessions that are running keep the binary they were started with.
+# Env: BINDIR (default ~/.local/bin), CARGO_TARGET_DIR (default ./target).
+set -eu
+
+here=$(cd "$(dirname "$0")" && pwd)
+bindir=${BINDIR:-$HOME/.local/bin}
+dest=$bindir/feet
+old=$dest.old
+aside=$dest.rolled-back
+
+die() {
+	echo "install: $*" >&2
+	exit 1
+}
+
+# a running feet keeps its open file, so the new one is copied beside it and renamed over
+put() {
+	cp "$1" "$bindir/.feet.new"
+	chmod 755 "$bindir/.feet.new"
+	mv "$bindir/.feet.new" "$dest"
+}
+
+usage() {
+	sed -n '2,10p' "$0" | sed 's/^# \{0,1\}//'
+}
+
+[ $# -le 1 ] || die "one word at most (see --help)"
+case ${1:-} in
+-h | --help)
+	usage
+	;;
+rollback)
+	[ -f "$dest" ] || die "nothing to roll back: there is no $dest"
+	if [ -f "$old" ]; then
+		cmp -s "$old" "$dest" && die "nothing to roll back: $dest is already the previous one"
+		cp -p "$dest" "$aside"
+		put "$old"
+		echo "restored the previous $dest (the one taken back: $aside)"
+	else
+		mv "$dest" "$aside"
+		echo "there was no feet before: moved $dest to $aside"
+	fi
+	;;
+'')
+	target=${CARGO_TARGET_DIR:-$here/target}
+	(cd "$here" && CARGO_TARGET_DIR=$target cargo build --release --offline --locked --features window)
+	new=$target/release/feet
+	[ -f "$new" ] || die "the build left no $new"
+	mkdir -p "$bindir"
+	if [ -f "$dest" ] && cmp -s "$new" "$dest"; then
+		echo "already installed: $dest"
+	else
+		[ ! -f "$dest" ] || cp -p "$dest" "$old"
+		put "$new"
+		echo "installed $dest"
+	fi
+	case :$PATH: in
+	*:"$bindir":*) ;;
+	*) echo "note: $bindir is not on PATH" ;;
+	esac
+	echo "start: feet window   (its own window)"
+	echo "       feet attach   (in this terminal)"
+	;;
+*)
+	die "unknown word '$1' (see --help)"
+	;;
+esac

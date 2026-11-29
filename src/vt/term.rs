@@ -32,6 +32,9 @@ pub struct Modes {
     pub cursor_visible: bool,
     pub insert: bool,
     pub bracketed_paste: bool,
+    /// Cursor and keypad keys send their application sequences (DECCKM and DECKPAM).
+    pub app_cursor: bool,
+    pub app_keypad: bool,
     /// 1000, 1002 and 1006.
     pub mouse_click: bool,
     pub mouse_drag: bool,
@@ -45,6 +48,8 @@ impl Default for Modes {
             cursor_visible: true,
             insert: false,
             bracketed_paste: false,
+            app_cursor: false,
+            app_keypad: false,
             mouse_click: false,
             mouse_drag: false,
             mouse_sgr: false,
@@ -180,6 +185,22 @@ impl Term {
         }
     }
 
+    /// As `resize`, but the lines of the primary screen are cut again at the new width. Full-screen programs draw
+    /// the alternate one themselves.
+    pub fn reflow(&mut self, cols: usize, rows: usize, sink: &mut Sink<'_>) {
+        let (cols, rows) = clamp_size(cols, rows);
+        self.primary.reflow(cols, rows, |row| {
+            if !row.saved {
+                sink(Event::Row(row));
+            }
+        });
+        if self.on_alternate {
+            // Where the cursor goes back to when the full-screen program is done.
+            self.saved[0].cursor = self.primary.cursor;
+        }
+        self.resize_rest(cols, rows);
+    }
+
     pub fn resize(&mut self, cols: usize, rows: usize, sink: &mut Sink<'_>) {
         let (cols, rows) = clamp_size(cols, rows);
         self.primary.resize(cols, rows, |row| {
@@ -187,6 +208,11 @@ impl Term {
                 sink(Event::Row(row));
             }
         });
+        self.resize_rest(cols, rows);
+    }
+
+    /// Everything but the primary screen.
+    fn resize_rest(&mut self, cols: usize, rows: usize) {
         self.alternate.resize(cols, rows, |_| {});
         let old = self.tabs.len();
         self.tabs.resize(cols, false);
@@ -381,6 +407,8 @@ impl Term {
                 self.tabs[x] = true;
             }
             ([], b'c') => self.full_reset(),
+            ([], b'=') => self.modes.app_keypad = true,
+            ([], b'>') => self.modes.app_keypad = false,
             ([b'('], set) => self.pen.graphics[0] = set == b'0',
             ([b')'], set) => self.pen.graphics[1] = set == b'0',
             _ => {}
@@ -402,6 +430,7 @@ impl Term {
 
     fn private_mode(&mut self, mode: u16, on: bool) {
         match mode {
+            1 => self.modes.app_cursor = on,
             7 => self.modes.autowrap = on,
             25 => self.modes.cursor_visible = on,
             // 47 and 1047 are older forms of 1049; they must keep out of the history just the same.

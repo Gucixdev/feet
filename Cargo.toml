@@ -7,5 +7,10 @@ rust-version = "1.89"
 license = "MIT"
 description = "A terminal and multiplexer whose scrollback is still there tomorrow"
 
+[features]
+# The Wayland window. Without it feet needs libc only.
+window = ["dep:lazyui"]
+
 [dependencies]
 libc = "0.2"
+lazyui = { path = "../../lazyUI-rs", default-features = false, features = ["gui"], optional = true }

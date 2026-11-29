@@ -17,6 +17,7 @@ pub struct Dirs {
     pub runtime: PathBuf,
     pub home: PathBuf,
     pub work: PathBuf,
+    pub config: PathBuf,
 }
 
 impl Dirs {
@@ -27,7 +28,9 @@ impl Dirs {
             temp = "/tmp".into();
         }
         let nanos = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap().as_nanos();
-        let name = format!("feet-test-{}-{}-{nanos}", std::process::id(), COUNT.fetch_add(1, Ordering::Relaxed));
+        // Short: the path of a Unix socket under here has to fit into 108 bytes.
+        let count = COUNT.fetch_add(1, Ordering::Relaxed);
+        let name = format!("ft-{}-{count}-{}", std::process::id(), nanos % 1_000_000_000);
         let base = temp.join(name);
         // create_dir fails when the directory exists, so what is removed later is only what was made here.
         std::fs::create_dir(&base).unwrap();
@@ -37,7 +40,14 @@ impl Dirs {
             std::fs::create_dir(&dir).unwrap();
             dir
         };
-        Dirs { state: make("state"), runtime: make("run"), home: make("home"), work: make("work"), base }
+        Dirs {
+            state: make("state"),
+            runtime: make("run"),
+            home: make("home"),
+            work: make("work"),
+            config: make("config"),
+            base,
+        }
     }
 
     /// Where feet keeps its files.
@@ -49,12 +59,31 @@ impl Dirs {
         self.store().join("sessions").join(name)
     }
 
+    /// Ends the servers this test started. Their process ids are in the lock files in its runtime directory.
+    fn end_servers(&self) {
+        for path in files(&self.runtime) {
+            let Some(name) = path.file_name().and_then(|n| n.to_str()?.strip_suffix(".lock")) else { continue };
+            let mut command = Command::new(BIN);
+            command.args(["kill", name]);
+            self.env(&mut command);
+            let _ = command.output();
+            let pid = std::fs::read_to_string(&path).unwrap_or_default();
+            let Ok(pid) = pid.trim().parse::<u32>() else { continue };
+            // Only a process that still runs with this test's directories is killed.
+            let ours = |bytes: Vec<u8>| find(&bytes, self.base.as_os_str().as_encoded_bytes());
+            if std::fs::read(format!("/proc/{pid}/environ")).is_ok_and(ours) {
+                let _ = Command::new("/bin/sh").arg("-c").arg(format!("kill -9 {pid}")).status();
+            }
+        }
+    }
+
     pub fn env(&self, command: &mut Command) {
         command
             .env_clear()
             .env("HOME", &self.home)
             .env("XDG_STATE_HOME", &self.state)
             .env("XDG_RUNTIME_DIR", &self.runtime)
+            .env("XDG_CONFIG_HOME", &self.config)
             .env("PATH", "/usr/local/bin:/usr/bin:/bin")
             .env("SHELL", "/bin/sh")
             .env("LANG", "C.UTF-8")
@@ -65,6 +94,7 @@ impl Dirs {
 
 impl Drop for Dirs {
     fn drop(&mut self) {
+        self.end_servers();
         let _ = std::fs::remove_dir_all(&self.base);
     }
 }
@@ -133,6 +163,41 @@ impl Feet {
                 true
             }
             Err(e) => e.kind() == std::io::ErrorKind::WouldBlock,
+        }
+    }
+
+    pub fn id(&self) -> u32 {
+        self.child.id()
+    }
+
+    /// What a terminal of this size shows after all the output so far.
+    pub fn screen(&self, cols: usize, rows: usize) -> Vec<String> {
+        let mut term = Term::new(cols, rows);
+        term.feed(&self.output, &mut |_| {});
+        term.grid().lines[..].iter().map(|r| r.text()).collect()
+    }
+
+    /// Reads output until `done` says so.
+    pub fn wait_until(&mut self, mut done: impl FnMut(&Feet) -> bool) {
+        let end = Instant::now() + PATIENCE;
+        while !done(self) {
+            if Instant::now() > end {
+                let tail = &self.output[self.output.len().saturating_sub(600)..];
+                let screen = self.screen(80, 24).join("\n");
+                panic!("not seen. Screen:\n{screen}\nOutput ends: {:?}", String::from_utf8_lossy(tail));
+            }
+            if self.pty.is_none() || !self.pump(Duration::from_millis(50)) {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+    }
+
+    /// Like `wait_until`, for after feet has ended.
+    pub fn wait_until_dead(&self, mut done: impl FnMut() -> bool) {
+        let end = Instant::now() + PATIENCE;
+        while !done() {
+            assert!(Instant::now() < end, "not seen after feet ended");
+            std::thread::sleep(Duration::from_millis(20));
         }
     }
 

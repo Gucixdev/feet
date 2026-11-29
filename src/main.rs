@@ -1,42 +1,85 @@
-//! The command line and the run loop.
+//! The command line, and the run loop of `feet run`.
 
 use std::ffi::OsString;
 use std::fs::File;
 use std::io::{self, IsTerminal, Read, Write};
 use std::os::fd::{AsFd, AsRawFd};
+use std::os::unix::ffi::OsStringExt;
 use std::path::PathBuf;
-use std::process::{Child, Command, ExitCode, ExitStatus};
+use std::process::{ExitCode, ExitStatus};
 use std::time::{Duration, Instant};
 
-use feet::pty::{self, Pty};
-use feet::store::{self, Layout, Record, Store};
-use feet::vt::grid::{self, Row, Style};
-use feet::vt::term::{Event, Term};
+use feet::client::{self, write_out, Wanted};
+use feet::layout::Axis;
+use feet::pane::{self, Pane, Program, Saver};
+use feet::proto::{self, Size, Wish};
+use feet::pty;
+use feet::runtime;
+use feet::search;
+use feet::server;
+use feet::store::{self, Store};
+use feet::vt::term::Term;
 
-const USAGE: &str = "usage: feet run [--session NAME] [--no-persist] [-- CMD...]
+const USAGE: &str = "usage: feet window [NAME] [--no-persist] [-- CMD...]
+       feet reopen
+       feet attach [NAME] [--no-persist] [-- CMD...]
+       feet kill NAME
+       feet search TEXT [NAME]
+       feet panes [-s NAME]
+       feet split [-s NAME] [-p PANE] [--stacked]
+       feet focus [-s NAME] PANE
+       feet close [-s NAME] [-p PANE]
+       feet send [-s NAME] [-p PANE] [--enter] [--] TEXT...
+       feet capture [-s NAME] [-p PANE] [--history]
+       feet run [--session NAME] [--no-persist] [-- CMD...]
        feet list
        feet wipe NAME
 
-run   one pane inside this terminal; what scrolls by is saved under the session's name (default: \"default\")
-      and shown again when the session is started the next time
-list  the saved sessions: name, running or saved, directory
-wipe  remove everything saved for a session
+window  show a session in a window of its own (without a name: default, default-2, ...)
+reopen  open again the windows that were open, each on its session
+attach  show a session (default: \"default\") in this terminal, with splits; start it if need be. Its programs go
+        on running after you leave it
+kill    end a running session and its programs; what was saved stays
+run     one pane inside this terminal, without a server; what scrolls by is saved under the session's name
+list    the saved sessions: name, running or saved, directory
+wipe    remove everything saved for a session
+search  the lines that have TEXT, in every pane of every saved session, running or not, as
+        session:pane:line: text. A TEXT without capitals matches both cases. Exits 1 when nothing matches
+panes   the panes of a running session: number, * on the focused one, size, directory, title
+split   split a pane side by side, or with --stacked one above the other; prints the new pane's number
+focus, close   focus or close a pane
+send    type TEXT into a pane; --enter presses Enter after it
+capture print the text on a pane's screen, or with --history all of it
+        Without -s the session is $FEET_SESSION, else \"default\". Without -p the pane is the one the command is
+        typed in, else the focused one.
+
+In an attached session, after the prefix key (Ctrl+B unless the config says otherwise):
+  e or %  split side by side       o or \"  split one above the other
+  arrows  move the focus           Tab      focus the next pane
+  Ctrl+arrows  move a border       w or x   close the pane
+  [       scroll back (q leaves)   d        detach
+  the prefix again                 the prefix key itself
+
+In a window:
+  Ctrl+Shift+E  split side by side    Ctrl+Shift+O  split one above the other
+  Alt+arrows    move the focus        Ctrl+Shift+W  close the pane
+  Ctrl+Shift+C  copy                  Ctrl+Shift+V  paste
+  Shift+PageUp, Shift+PageDown, the wheel    scroll
+  The mouse focuses panes, drags their borders and selects; the middle button pastes the selection.
 
 Saved history is not encrypted and holds whatever was printed.";
 
-/// The screen snapshot is written at most this often.
-const SNAPSHOT_EVERY: Duration = Duration::from_millis(200);
-/// The history is fdatasynced at most this often while output flows, and once it has been quiet for `QUIET`.
-const SYNC_EVERY: Duration = Duration::from_secs(1);
-const QUIET: Duration = Duration::from_millis(200);
-/// The longest wait: the directory is looked up and the child checked on at least this often.
-const TICK: Duration = Duration::from_millis(500);
-/// How long output is still read after the child has ended, if something else keeps the terminal open.
-const LINGER: Duration = Duration::from_millis(200);
 const MAX_PENDING_INPUT: usize = 64 * 1024;
 
 enum Invocation {
     Run { session: String, persist: bool, command: Vec<OsString> },
+    Window { session: Option<String>, persist: bool, command: Vec<OsString> },
+    Reopen,
+    Attach { session: String, persist: bool, command: Vec<OsString> },
+    Server(server::Options),
+    Kill(String),
+    Search { query: String, session: Option<String> },
+    Control { session: String, pane: Option<u32>, wish: Wish },
     List,
     Wipe(String),
     Help,
@@ -51,25 +94,152 @@ fn session_name(value: Option<OsString>) -> Result<String, String> {
     }
 }
 
+/// What follows `--`.
+fn rest(args: &mut impl Iterator<Item = OsString>) -> Result<Vec<OsString>, String> {
+    let command: Vec<OsString> = args.collect();
+    match command.is_empty() {
+        true => Err("no command after --".into()),
+        false => Ok(command),
+    }
+}
+
+/// `run` takes the name after `--session`; `attach` and `window` take it as it is.
+fn parse_session(
+    verb: &str,
+    args: &mut impl Iterator<Item = OsString>,
+) -> Result<(Option<String>, bool, Vec<OsString>), String> {
+    let (mut session, mut persist, mut command) = (None, true, Vec::new());
+    while let Some(arg) = args.next() {
+        match arg.to_str() {
+            Some("--session") if verb == "run" => session = Some(session_name(args.next())?),
+            Some("--no-persist") => persist = false,
+            Some("--") => command = rest(args)?,
+            Some(word) if verb != "run" && session.is_none() && !word.starts_with('-') => {
+                session = Some(session_name(Some(arg))?);
+            }
+            _ => return Err(format!("{verb}: unknown argument {arg:?}")),
+        }
+    }
+    Ok((session, persist, command))
+}
+
+fn or_default(session: Option<String>) -> String {
+    session.unwrap_or_else(|| "default".into())
+}
+
+/// The arguments a client starts a server with. Not for people.
+fn parse_server(args: &mut impl Iterator<Item = OsString>) -> Result<server::Options, String> {
+    let mut name = None;
+    let mut size = Size::cells(80, 24);
+    let (mut persist, mut command) = (true, Vec::new());
+    while let Some(arg) = args.next() {
+        let mut value = || args.next().and_then(|v| v.into_string().ok()).ok_or("server: a value is missing");
+        let number = |v: &str| v.parse::<u32>().map_err(|_| format!("server: {v:?} is not a number"));
+        match arg.to_str() {
+            Some("--session") => name = Some(session_name(Some(value()?.into()))?),
+            Some("--width") => size.width = number(&value()?)?,
+            Some("--height") => size.height = number(&value()?)?,
+            Some("--cell") => {
+                let cell = value()?;
+                let (w, h) = cell.split_once('x').ok_or("server: --cell is WxH")?;
+                (size.cell_w, size.cell_h) = (number(w)?, number(h)?);
+            }
+            Some("--no-persist") => persist = false,
+            Some("--") => command = rest(args)?,
+            _ => return Err(format!("server: unknown argument {arg:?}")),
+        }
+    }
+    let name = name.ok_or("server: no --session")?;
+    Ok(server::Options { name, size, persist, command })
+}
+
+/// `panes`, `split`, `focus`, `close`, `send` and `capture`: what is asked of a running session.
+fn parse_control(verb: &str, args: &mut impl Iterator<Item = OsString>) -> Result<Invocation, String> {
+    let (mut session, mut pane) = (None, None);
+    let (mut stacked, mut enter, mut history) = (false, false, false);
+    let mut words: Vec<OsString> = Vec::new();
+    let number = |value: Option<OsString>| {
+        let text = value.ok_or("a pane number is missing")?;
+        text.to_str().and_then(|t| t.parse::<u32>().ok()).ok_or(format!("not a pane number: {text:?}"))
+    };
+    while let Some(arg) = args.next() {
+        match arg.to_str() {
+            Some("-s") => session = Some(session_name(args.next())?),
+            Some("-p") if verb != "panes" && verb != "focus" => pane = Some(number(args.next())?),
+            Some("--stacked") if verb == "split" => stacked = true,
+            Some("--enter") if verb == "send" => enter = true,
+            Some("--history") if verb == "capture" => history = true,
+            Some("--") if verb == "send" => words.extend(args.by_ref()),
+            // The first word of a text ends the options: what follows is part of it.
+            _ if verb == "send" && !arg.as_encoded_bytes().starts_with(b"-") => {
+                words.push(arg);
+                words.extend(args.by_ref());
+            }
+            _ if verb == "focus" && pane.is_none() => pane = Some(number(Some(arg))?),
+            _ => return Err(format!("unknown argument {arg:?}")),
+        }
+    }
+
+    // Inside a pane the session is the one it belongs to, and its number counts there and nowhere else.
+    let own = std::env::var("FEET_SESSION").ok().filter(|name| store::valid_name(name));
+    let session = session.or_else(|| own.clone()).unwrap_or_else(|| "default".into());
+    if pane.is_none() && verb != "panes" && verb != "focus" && own.as_ref() == Some(&session) {
+        pane = std::env::var("FEET_PANE").ok().and_then(|p| p.parse().ok());
+    }
+    let wish = match verb {
+        "panes" => Wish::Panes,
+        "split" => Wish::Split(if stacked { Axis::Stacked } else { Axis::SideBySide }),
+        "focus" if pane.is_none() => return Err("which pane?".into()),
+        "focus" => Wish::Focus,
+        "close" => Wish::Close,
+        "capture" => Wish::Capture { history },
+        _ => {
+            if words.is_empty() && !enter {
+                return Err("nothing to send".into());
+            }
+            let words: Vec<Vec<u8>> = words.into_iter().map(OsString::into_vec).collect();
+            let mut bytes = words.join(&b' ');
+            if enter {
+                bytes.push(b'\r');
+            }
+            if bytes.len() > proto::MAX_FROM_CLIENT - 64 {
+                return Err("too much to send at once".into());
+            }
+            Wish::Send(bytes)
+        }
+    };
+    Ok(Invocation::Control { session, pane, wish })
+}
+
 fn parse(mut args: impl Iterator<Item = OsString>) -> Result<Invocation, String> {
     let first = args.next().ok_or("no command given")?;
     let invocation = match first.to_str() {
         Some("run") => {
-            let (mut session, mut persist, mut command) = ("default".to_string(), true, Vec::new());
-            while let Some(arg) = args.next() {
-                match arg.to_str() {
-                    Some("--session") => session = session_name(args.next())?,
-                    Some("--no-persist") => persist = false,
-                    Some("--") => {
-                        command = args.by_ref().collect();
-                        if command.is_empty() {
-                            return Err("no command after --".into());
-                        }
-                    }
-                    _ => return Err(format!("run: unknown argument {arg:?}")),
-                }
+            let (session, persist, command) = parse_session("run", &mut args)?;
+            Invocation::Run { session: or_default(session), persist, command }
+        }
+        Some("attach") => {
+            let (session, persist, command) = parse_session("attach", &mut args)?;
+            Invocation::Attach { session: or_default(session), persist, command }
+        }
+        Some("window") => {
+            let (session, persist, command) = parse_session("window", &mut args)?;
+            Invocation::Window { session, persist, command }
+        }
+        Some("reopen") => Invocation::Reopen,
+        Some("server") => Invocation::Server(parse_server(&mut args)?),
+        Some("kill") => Invocation::Kill(session_name(args.next())?),
+        Some("search") => {
+            let query = args.next().ok_or("what to search for is missing")?;
+            let query = query.into_string().map_err(|q| format!("not text: {q:?}"))?;
+            if query.is_empty() {
+                return Err("what to search for is missing".into());
             }
-            return Ok(Invocation::Run { session, persist, command });
+            let session = args.next().map(|name| session_name(Some(name))).transpose()?;
+            Invocation::Search { query, session }
+        }
+        Some(verb @ ("panes" | "split" | "focus" | "close" | "send" | "capture")) => {
+            parse_control(verb, &mut args)?
         }
         Some("list") => Invocation::List,
         Some("wipe") => Invocation::Wipe(session_name(args.next())?),
@@ -93,7 +263,25 @@ fn main() -> ExitCode {
     };
     let result = match invocation {
         Invocation::Run { session, persist, command } => run(&session, persist, &command),
+        Invocation::Attach { session, persist, command } => {
+            client::attach(&Wanted { session: &session, persist, command: &command })
+        }
+        Invocation::Window { session, persist, command } => window(session.as_deref(), persist, &command),
+        Invocation::Reopen => reopen(),
+        Invocation::Server(options) => server::run(options).map(|()| 0),
+        Invocation::Kill(name) => client::kill(&name).map(|()| 0),
         Invocation::List => list().map(|()| 0),
+        // As with grep: 1 says that nothing matched, 2 that the search failed.
+        Invocation::Search { query, session } => match search(&query, session.as_deref()) {
+            Err(error) => {
+                eprintln!("feet: {error}");
+                Ok(2)
+            }
+            found => found,
+        },
+        Invocation::Control { session, pane, wish } => {
+            client::ask(&session, pane, wish).and_then(|text| print_plain(&text)).map(|()| 0)
+        }
         Invocation::Wipe(name) => store::root().and_then(|root| store::wipe(&root, &name)).map(|()| 0),
         Invocation::Help => writeln!(io::stdout(), "{USAGE}").map(|()| 0),
         Invocation::Version => writeln!(io::stdout(), "feet {}", env!("CARGO_PKG_VERSION")).map(|()| 0),
@@ -107,6 +295,57 @@ fn main() -> ExitCode {
     }
 }
 
+#[cfg(feature = "window")]
+use feet::window::app::{reopen, run as window};
+
+#[cfg(not(feature = "window"))]
+fn without_window() -> io::Result<u8> {
+    Err(io::Error::other("this feet was built without the window; build it with `--features window`"))
+}
+
+#[cfg(not(feature = "window"))]
+fn window(_: Option<&str>, _: bool, _: &[OsString]) -> io::Result<u8> {
+    without_window()
+}
+
+#[cfg(not(feature = "window"))]
+fn reopen() -> io::Result<u8> {
+    without_window()
+}
+
+/// Prints text that holds what programs wrote or what files are named, without anything a terminal would act on.
+fn print_plain(text: &str) -> io::Result<()> {
+    let plain = text.replace(|c: char| c.is_control() && c != '\n' && c != '\t', "\u{fffd}");
+    io::stdout().lock().write_all(plain.as_bytes())
+}
+
+/// Searches one session, or every saved one. Returns the exit code.
+fn search(query: &str, only: Option<&str>) -> io::Result<u8> {
+    let (root, dir) = (store::root()?, runtime::dir()?);
+    let saved: Vec<String> = store::list(&root)?.into_iter().map(|entry| entry.name).collect();
+    let names = match only {
+        Some(name) => vec![name.to_string()],
+        None => saved.clone(),
+    };
+    let mut any = false;
+    for name in names {
+        // A running server has what is on the disk, and what is not there yet.
+        let found = if runtime::connect(&dir, &name)?.is_some() {
+            client::ask(&name, None, Wish::Search(query.into()))?
+        } else if saved.contains(&name) {
+            search::saved(&root, &name, query)?
+        } else {
+            return Err(io::Error::other(format!("no session {name:?}")));
+        };
+        any |= !found.is_empty();
+        print_plain(&found)?;
+        if found.len() >= search::MAX_FOUND {
+            eprintln!("feet: session {name} has more matches; they are left out");
+        }
+    }
+    Ok(u8::from(!any))
+}
+
 fn list() -> io::Result<()> {
     let mut out = io::stdout().lock();
     for entry in store::list(&store::root()?)? {
@@ -114,194 +353,6 @@ fn list() -> io::Result<()> {
         // A directory name may hold anything, also bytes a terminal would act on.
         let dir = entry.dir.map(|d| d.to_string_lossy().replace(char::is_control, "?")).unwrap_or_default();
         writeln!(out, "{}\t{state}\t{dir}", entry.name)?;
-    }
-    Ok(())
-}
-
-/// The store of a running session. After the first failure nothing more is written, and the user is told.
-struct Saver {
-    store: Option<Store>,
-    session: String,
-}
-
-impl Saver {
-    fn keep(&mut self, write: impl FnOnce(&mut Store) -> io::Result<()>) {
-        if let Some(Err(error)) = self.store.as_mut().map(write) {
-            self.store = None;
-            // Not eprint!: it panics when stderr is gone, and the program in the pane must go on.
-            let _ = write!(
-                io::stderr(),
-                "\r\nfeet: saving has stopped: {error}\r\nfeet: what is on disk may be old and may hold \
-                 cleared text; `feet wipe {}` removes it\r\n",
-                self.session
-            );
-        }
-    }
-
-    fn take(&mut self, event: Event<'_>) {
-        self.keep(|store| match event {
-            Event::Row(row) => store.push(row),
-            Event::Clear => store.clear(),
-        });
-    }
-}
-
-/// Everything that follows the child's output: the grid, and what is saved of it.
-struct Pane {
-    term: Term,
-    saver: Saver,
-    dir: PathBuf,
-    /// The screen may differ from the last snapshot.
-    changed: bool,
-    last_snapshot: Option<Instant>,
-    last_dir_check: Instant,
-    last_output: Instant,
-    last_sync: Instant,
-}
-
-impl Pane {
-    fn output(&mut self, bytes: &[u8]) {
-        let saver = &mut self.saver;
-        let mut cleared = false;
-        self.term.feed(bytes, &mut |event| {
-            cleared |= matches!(event, Event::Clear);
-            saver.take(event);
-        });
-        // In pass-through the terminal outside answers DSR and DA; a second answer would be typed twice.
-        self.term.take_replies();
-        saver.keep(Store::flush);
-        if cleared {
-            self.snapshot();
-        }
-        self.changed = true;
-        self.last_output = Instant::now();
-    }
-
-    fn resize(&mut self, cols: u16, rows: u16) {
-        let saver = &mut self.saver;
-        self.term.resize(cols.into(), rows.into(), &mut |event| saver.take(event));
-        saver.keep(Store::flush);
-        self.changed = true;
-    }
-
-    /// Takes the child's directory from /proc, or from OSC 7 when /proc cannot tell.
-    fn follow_dir(&mut self, pty: &Pty) {
-        if let Some(dir) = pty.foreground_dir().or_else(|| self.term.osc7_dir().cloned()) {
-            self.dir = dir;
-        }
-    }
-
-    fn save_layout(&mut self) {
-        let layout = Layout { dir: Some(self.dir.clone()), title: self.term.title().to_string() };
-        self.saver.keep(|store| store.write_layout(&layout));
-    }
-
-    fn snapshot(&mut self) {
-        let rows = self.term.snapshot_rows();
-        self.saver.keep(|store| store.write_screen(&rows));
-        self.changed = false;
-        self.last_snapshot = Some(Instant::now());
-    }
-
-    /// Does what is due and returns how long until the next thing is.
-    fn tick(&mut self, pty: &Pty) -> Duration {
-        let mut wait = TICK;
-        // A directory can change without any output.
-        if self.last_dir_check.elapsed() >= TICK {
-            self.follow_dir(pty);
-            self.save_layout();
-            self.last_dir_check = Instant::now();
-        }
-        if self.changed {
-            let since = self.last_snapshot.map_or(SNAPSHOT_EVERY, |t| t.elapsed());
-            if since >= SNAPSHOT_EVERY {
-                self.follow_dir(pty);
-                self.save_layout();
-                self.snapshot();
-            } else {
-                wait = wait.min(SNAPSHOT_EVERY - since);
-            }
-        }
-        if self.saver.store.as_ref().is_some_and(Store::needs_sync) {
-            let (since_sync, quiet) = (self.last_sync.elapsed(), self.last_output.elapsed());
-            if since_sync >= SYNC_EVERY || quiet >= QUIET {
-                self.saver.keep(Store::sync);
-                self.last_sync = Instant::now();
-            } else {
-                wait = wait.min((SYNC_EVERY - since_sync).min(QUIET - quiet));
-            }
-        }
-        wait
-    }
-}
-
-/// The bytes that show saved rows on a terminal `cols` wide.
-fn replay(records: &[Record], cols: usize) -> Vec<u8> {
-    let mut out = Vec::new();
-    for row in store::restored(records) {
-        row.render(&mut out);
-        // A row that wrapped at this very width wraps again by itself.
-        if !(row.wraps && row.cells.len() == cols) {
-            out.extend_from_slice(b"\r\n");
-        }
-    }
-    out
-}
-
-fn restored_marker() -> Row {
-    let style = Style { attrs: grid::DIM, ..Style::default() };
-    Row::plain(&format!("── restored {} ──", pty::local_time()), style)
-}
-
-fn spawn(command: &[OsString], dir: Option<&PathBuf>, cols: u16, rows: u16) -> io::Result<(Pty, Child)> {
-    let shell = std::env::var_os("SHELL").filter(|s| !s.is_empty()).unwrap_or_else(|| "/bin/sh".into());
-    let (program, args) = match command.split_first() {
-        Some((program, args)) => (program, args),
-        None => (&shell, &[][..]),
-    };
-    let mut child = Command::new(program);
-    child.args(args).env("TERM", "xterm-256color").env_remove("LINES").env_remove("COLUMNS");
-    if let Some(dir) = dir {
-        child.current_dir(dir);
-    }
-    Pty::spawn(child, cols, rows).map_err(|e| io::Error::new(e.kind(), format!("cannot start {program:?}: {e}")))
-}
-
-/// A restored session starts where it was: in the saved directory, or in $HOME when that cannot be entered.
-fn start(
-    command: &[OsString],
-    saved: Option<&PathBuf>,
-    cols: u16,
-    rows: u16,
-) -> io::Result<(Pty, Child, PathBuf)> {
-    let here = || std::env::current_dir().unwrap_or_else(|_| "/".into());
-    let Some(saved) = saved else {
-        let (pty, child) = spawn(command, None, cols, rows)?;
-        return Ok((pty, child, here()));
-    };
-    if saved.is_dir() {
-        if let Ok((pty, child)) = spawn(command, Some(saved), cols, rows) {
-            return Ok((pty, child, saved.clone()));
-        }
-    }
-    let home = std::env::var_os("HOME").map(PathBuf::from).filter(|h| h.is_dir()).unwrap_or_else(|| "/".into());
-    let (pty, child) = spawn(command, Some(&home), cols, rows)?;
-    Ok((pty, child, home))
-}
-
-/// Writes to the terminal outside, which may be set not to block.
-fn write_out(out: &mut File, mut bytes: &[u8]) -> io::Result<()> {
-    while !bytes.is_empty() {
-        match out.write(bytes) {
-            Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
-            Ok(n) => bytes = &bytes[n..],
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
-            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                let mut fds = [pty::pollfd { fd: out.as_raw_fd(), events: pty::POLLOUT, revents: 0 }];
-                pty::poll(&mut fds, -1)?;
-            }
-            Err(e) => return Err(e),
-        }
     }
     Ok(())
 }
@@ -317,6 +368,8 @@ fn leave_modes(term: &Term) -> Vec<u8> {
         // CSI r moves the cursor home, so the position is saved around it.
         (region_set, "\x1b7\x1b[r\x1b8"),
         (!modes.autowrap, "\x1b[?7h"),
+        (modes.app_cursor, "\x1b[?1l"),
+        (modes.app_keypad, "\x1b>"),
         (!modes.cursor_visible, "\x1b[?25h"),
         (modes.insert, "\x1b[4l"),
         (modes.bracketed_paste, "\x1b[?2004l"),
@@ -336,10 +389,29 @@ fn exit_code(status: ExitStatus) -> u8 {
     status.code().or_else(|| status.signal().map(|s| 128 + s)).map_or(1, |c| c as u8)
 }
 
+/// Tells the user, once, that saving has stopped.
+fn report(pane: &mut Pane, session: &str) {
+    if let Some(error) = pane.saver.error.take() {
+        let [first, second] = pane::saving_stopped(&error, session);
+        // Not eprint!: it panics when stderr is gone, and the program in the pane must go on.
+        let _ = write!(io::stderr(), "\r\n{first}\r\n{second}\r\n");
+    }
+}
+
+fn save_layout(pane: &mut Pane) {
+    let layout = pane.layout();
+    pane.saver.keep(|store| store.write_layout(&layout));
+}
+
 fn run(session: &str, persist: bool, command: &[OsString]) -> io::Result<u8> {
+    let (config, complaints) = feet::config::load();
+    for line in complaints {
+        eprintln!("feet: {line}");
+    }
     let (mut store, mut saved) = (None, store::Saved::default());
     if persist {
-        let (opened, found) = Store::open(&store::root()?, session)?;
+        let (mut opened, found) = Store::open(&store::root()?, session)?;
+        opened.set_limits(config.history_rows, config.history_bytes);
         (store, saved) = (Some(opened), found);
     }
     let mut input_file = File::from(io::stdin().as_fd().try_clone_to_owned()?);
@@ -349,27 +421,20 @@ fn run(session: &str, persist: bool, command: &[OsString]) -> io::Result<u8> {
     let (cols, rows) = size().unwrap_or((80, 24));
 
     let saved_dir = saved.layout.as_ref().and_then(|l| l.dir.clone());
-    let restoring = saved.layout.is_some() || !saved.history.is_empty() || !saved.screen.is_empty();
+    let restoring = pane::has_content(&saved);
     // Only its being there matters from here on, and it can be large.
     drop(std::mem::take(&mut saved.history));
     // Started before anything saved is changed: a command that cannot run leaves the session as it was.
     // A restored session that has no directory on record gets $HOME: the empty path cannot be entered.
     let wanted_dir = saved_dir.or_else(|| restoring.then(PathBuf::new));
-    let (pty, mut child, dir) = start(command, wanted_dir.as_ref(), cols, rows)?;
+    let shell = pane::shell(config.shell.as_deref());
+    let program = Program { command, shell: &shell, env: &[] };
+    let (pty, mut child, dir) = program.start(wanted_dir.as_deref(), cols, rows)?;
 
     pty::catch_signals()?;
     let _raw = stdin_is_terminal.then(|| pty::RawMode::enable(input_file.as_raw_fd())).transpose()?;
 
-    let mut pane = Pane {
-        term: Term::new(cols.into(), rows.into()),
-        saver: Saver { store, session: session.to_string() },
-        dir,
-        changed: true,
-        last_snapshot: None,
-        last_dir_check: Instant::now(),
-        last_output: Instant::now(),
-        last_sync: Instant::now(),
-    };
+    let mut pane = Pane::new(Term::new(cols.into(), rows.into()), Saver::new(store), dir);
     if let Some(layout) = &saved.layout {
         pane.term.set_title(&layout.title);
     }
@@ -379,26 +444,15 @@ fn run(session: &str, persist: bool, command: &[OsString]) -> io::Result<u8> {
         write_out(&mut out, format!("\x1b[r\x1b[{rows};1H{}\x1b[H", "\n".repeat(rows.into())).as_bytes())?;
     }
     if restoring {
-        let mut history = Vec::new();
-        pane.saver.keep(|store| {
-            // The old screen joins the history, one row at a time under the same numbering, so a crash in the
-            // middle loses nothing and doubles nothing. Only then is the old snapshot replaced.
-            for row in std::mem::take(&mut saved.screen) {
-                store.push(&row)?;
-            }
-            store.push(&restored_marker())?;
-            store.sync()?;
-            store.write_screen(&[])?;
-            history = store.history()?;
-            Ok(())
-        });
-        let shown = replay(&history, pane.term.grid().cols);
+        let history = pane::restore(&mut pane.saver, std::mem::take(&mut saved.screen));
+        let shown = pane::replay(&history, pane.term.grid().cols);
         write_out(&mut out, &shown)?;
         pane.term.feed(&shown, &mut |_| {});
         pane.term.take_replies();
         pane.term.mark_saved_above_cursor();
     }
-    pane.save_layout();
+    save_layout(&mut pane);
+    report(&mut pane, session);
 
     let mut buf = vec![0; 64 * 1024];
     let mut pending = Vec::new();
@@ -408,10 +462,14 @@ fn run(session: &str, persist: bool, command: &[OsString]) -> io::Result<u8> {
         if pty::resized() {
             if let Some((cols, rows)) = size() {
                 pty.resize(cols, rows)?;
-                pane.resize(cols, rows);
+                pane.resize(cols, rows, &mut |_| {});
             }
         }
-        let mut wait = pane.tick(&pty);
+        let (mut wait, layout_due) = pane.tick(Some(&pty));
+        if layout_due {
+            save_layout(&mut pane);
+        }
+        report(&mut pane, session);
         if ended.is_some() {
             wait = wait.min(Duration::from_millis(20));
         }
@@ -433,7 +491,11 @@ fn run(session: &str, persist: bool, command: &[OsString]) -> io::Result<u8> {
                 Ok(0) => break,
                 Ok(n) => {
                     // Saved first, shown second: what the user has seen is on its way to the disk.
-                    pane.output(&buf[..n]);
+                    pane.output(&buf[..n], &mut |_| {});
+                    // In pass-through the terminal outside answers DSR and DA; a second answer would be typed
+                    // twice.
+                    pane.term.take_replies();
+                    report(&mut pane, session);
                     if write_out(&mut out, &buf[..n]).is_err() {
                         break;
                     }
@@ -461,7 +523,7 @@ fn run(session: &str, persist: bool, command: &[OsString]) -> io::Result<u8> {
         }
         match ended {
             None if child.try_wait()?.is_some() => ended = Some(Instant::now()),
-            Some(at) if at.elapsed() >= LINGER => break,
+            Some(at) if at.elapsed() >= pane::LINGER => break,
             _ => {}
         }
     }
@@ -469,9 +531,9 @@ fn run(session: &str, persist: bool, command: &[OsString]) -> io::Result<u8> {
     if child.try_wait()?.is_none() {
         pane.follow_dir(&pty);
     }
-    pane.save_layout();
-    pane.snapshot();
-    pane.saver.keep(Store::sync);
+    save_layout(&mut pane);
+    pane.save();
+    report(&mut pane, session);
     if stdout_is_terminal {
         let _ = write_out(&mut out, &leave_modes(&pane.term));
     }

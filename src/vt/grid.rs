@@ -100,6 +100,13 @@ impl Row {
         self.trimmed().is_empty()
     }
 
+    /// Whether the last cell is only there because the wide character at the start of `next` did not fit.
+    pub fn filled(&self, next: &Row) -> bool {
+        self.wraps
+            && self.cells.last().is_some_and(|c| c.ch == ' ' && c.marks.is_none())
+            && next.cells.get(1).is_some_and(|c| c.ch == SPACER)
+    }
+
     /// The text without trailing spaces.
     pub fn text(&self) -> String {
         let mut s = String::new();
@@ -154,6 +161,37 @@ pub struct Cursor {
     pub y: usize,
     /// A character was written in the last column; the next one goes to the next line first.
     pub wrap_pending: bool,
+}
+
+/// The cells of one line that was cut into `rows`, all but the last of which go on in the next one.
+pub fn join(rows: &[Row]) -> Vec<Cell> {
+    let mut cells = Vec::new();
+    for (i, row) in rows.iter().enumerate() {
+        match rows.get(i + 1) {
+            Some(next) => cells.extend_from_slice(&row.cells[..row.cells.len() - usize::from(row.filled(next))]),
+            None => cells.extend_from_slice(row.trimmed()),
+        }
+    }
+    cells
+}
+
+/// A line cut into rows of `cols` columns, each with the position in `cells` where it begins. A wide character is
+/// never cut. `wraps` says whether the line goes on after its last cell.
+pub fn cut(cells: &[Cell], cols: usize, wraps: bool, saved: bool) -> Vec<(usize, Row)> {
+    let mut rows = Vec::new();
+    let (mut start, mut at) = (0, 0);
+    while at < cells.len() {
+        let width = if cells.get(at + 1).is_some_and(|c| c.ch == SPACER) { 2 } else { 1 };
+        if at + width - start > cols {
+            let mut row = cells[start..at].to_vec();
+            row.resize(cols, Cell::default());
+            rows.push((start, Row { cells: row, wraps: true, saved }));
+            start = at;
+        }
+        at += width;
+    }
+    rows.push((start, Row { cells: cells[start..].to_vec(), wraps, saved }));
+    rows
 }
 
 /// A screenful of rows. `style` arguments are the style of newly blanked cells.
@@ -316,6 +354,61 @@ impl Grid {
             x -= 1;
         }
         self.line_mut(y).cells[x].add_mark(mark);
+    }
+
+    /// Changes the size and cuts the lines again at the new width. The cursor stays on its character. Lines that
+    /// no longer fit leave at the top, and `gone` sees them; none comes back from there.
+    pub fn reflow(&mut self, cols: usize, rows: usize, mut gone: impl FnMut(&Row)) {
+        let old = self.cols;
+        let used = self.lines.iter().rposition(|l| !l.is_blank()).unwrap_or(0).max(self.cursor.y) + 1;
+        let mut lines = std::mem::take(&mut self.lines);
+        lines.truncate(used);
+        for line in &mut lines {
+            line.cells.truncate(old);
+        }
+
+        let mut out: Vec<Row> = Vec::new();
+        let mut cursor = Cursor::default();
+        let mut first = 0;
+        while first < lines.len() {
+            let mut last = first;
+            while lines[last].wraps && last + 1 < lines.len() {
+                last += 1;
+            }
+            let line = &lines[first..=last];
+            let mut cells = join(line);
+            // Where on this line the cursor is, if it is on it.
+            let at = (first..=last).contains(&self.cursor.y).then(|| {
+                let before = &lines[first..self.cursor.y];
+                let filled = |(i, row): (usize, &Row)| usize::from(row.filled(&lines[first + i + 1]));
+                let before: usize = before.iter().enumerate().map(|(i, r)| r.cells.len() - filled((i, r))).sum();
+                before + self.cursor.x + usize::from(self.cursor.wrap_pending)
+            });
+            if let Some(at) = at.filter(|&at| at > cells.len()) {
+                cells.resize(at, Cell::default());
+            }
+            let cut = cut(&cells, cols, lines[last].wraps, line.iter().all(|r| r.saved));
+            if let Some(at) = at {
+                let row = cut.iter().rposition(|(start, _)| *start <= at).unwrap_or(0);
+                let x = at - cut[row].0;
+                cursor = Cursor { x: x.min(cols - 1), y: out.len() + row, wrap_pending: x >= cols };
+            }
+            out.extend(cut.into_iter().map(|(_, row)| row));
+            first = last + 1;
+        }
+
+        for line in out.drain(..out.len().saturating_sub(rows)) {
+            gone(&line);
+            cursor.y = cursor.y.saturating_sub(1);
+        }
+        for line in &mut out {
+            if line.cells.len() < cols {
+                line.cells.resize(cols, Cell::default());
+            }
+        }
+        out.resize_with(rows, || Row::blank(cols, Style::default()));
+        (self.lines, self.cols, self.cursor) = (out, cols, cursor);
+        (self.top, self.bottom) = (0, rows - 1);
     }
 
     /// Changes the size. Lines are not rewrapped. Blank lines under the cursor go first when the screen gets
