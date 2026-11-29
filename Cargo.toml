@@ -1,0 +1,11 @@
+[package]
+name = "feet"
+version = "0.1.0"
+edition = "2021"
+# File::try_lock
+rust-version = "1.89"
+license = "MIT"
+description = "A terminal and multiplexer whose scrollback is still there tomorrow"
+
+[dependencies]
+libc = "0.2"
