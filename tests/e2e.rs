@@ -56,28 +56,24 @@ fn t4_killed_during_the_output_an_unbroken_prefix_is_left() {
 #[test]
 fn t5_cleared_text_is_gone_from_disk_and_stays_gone() {
     // The real program: `clear` sends CSI H, CSI 2 J, CSI 3 J.
-    for clear in ["clear"] {
-        let dirs = Dirs::new();
-        let script = format!(
-            "echo MARK-one-$((6*7)); seq -f 'filler %g' 100; echo MARK-two-$((6*7)); echo ready; \
-             while [ ! -e go ]; do sleep 0.05; done; {clear}; echo after-$((6*7)); \
-             while [ ! -e stop ]; do sleep 0.05; done"
-        );
-        let mut feet = Feet::script(&dirs, "s", &script);
-        feet.wait_for("ready\r\n");
-        feet.pump_for(SETTLE);
-        // Both markers are on disk first, one in the history and one on the screen.
-        assert!(!files_containing(&dirs.store(), "MARK-one-42").is_empty(), "{clear}");
-        assert!(!files_containing(&dirs.store(), "MARK-two-42").is_empty(), "{clear}");
-        std::fs::write(dirs.work.join("go"), "").unwrap();
-        feet.wait_for("after-42");
-        // At once: the clear had to reach the disk before what followed it was shown.
-        feet.kill();
-        assert_eq!(files_containing(&dirs.store(), "MARK-"), Vec::<std::path::PathBuf>::new(), "{clear}");
-        assert_eq!(files_containing(&dirs.store(), "filler "), Vec::<std::path::PathBuf>::new(), "{clear}");
-        let restored = restored_on_next_start(&dirs, "s");
-        assert!(restored.iter().all(|l| !l.contains("MARK-") && !l.contains("filler")), "{clear}: {restored:?}");
-    }
+    let dirs = Dirs::new();
+    let script = "echo MARK-one-$((6*7)); seq -f 'filler %g' 100; echo MARK-two-$((6*7)); echo ready; \
+         while [ ! -e go ]; do sleep 0.05; done; clear; echo after-$((6*7)); \
+         while [ ! -e stop ]; do sleep 0.05; done";
+    let mut feet = Feet::script(&dirs, "s", script);
+    feet.wait_for("ready\r\n");
+    feet.pump_for(SETTLE);
+    // Both markers are on disk first, one in the history and one on the screen.
+    assert!(!files_containing(&dirs.store(), "MARK-one-42").is_empty());
+    assert!(!files_containing(&dirs.store(), "MARK-two-42").is_empty());
+    std::fs::write(dirs.work.join("go"), "").unwrap();
+    feet.wait_for("after-42");
+    // At once: the clear had to reach the disk before what followed it was shown.
+    feet.kill();
+    assert_eq!(files_containing(&dirs.store(), "MARK-"), Vec::<std::path::PathBuf>::new());
+    assert_eq!(files_containing(&dirs.store(), "filler "), Vec::<std::path::PathBuf>::new());
+    let restored = restored_on_next_start(&dirs, "s");
+    assert!(restored.iter().all(|l| !l.contains("MARK-") && !l.contains("filler")), "{restored:?}");
 }
 
 #[test]
