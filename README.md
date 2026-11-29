@@ -132,8 +132,9 @@ then may be old and may still hold text you cleared afterwards.
 
 ## Limits
 
-- The window is drawn by the CPU into shared memory (`wl_shm`). There is no GPU path yet. One measurement (release
-  build): a full repaint of 320x83 cells at 1920x1080 took 8 ms in the median and 10 ms at worst.
+- The window is drawn by the CPU into shared memory (`wl_shm`). One measurement (release build): a full repaint of
+  320x83 cells at 1920x1080 took 8 ms in the median and 10 ms at worst. This is only the drawing: programs in a pane
+  use the GPU as in any terminal (tried with a small CUDA program under `feet run` and `feet attach`).
 - Tried as a window in a virtual machine under finedesktop, with software rendering. Not tried on a real desktop with
   its own graphics driver.
 - Character widths come from a table made from Unicode 16.0. Combining characters are kept, but emoji built from
