@@ -3,6 +3,7 @@
 
 use std::fs::{self, DirBuilder, File, OpenOptions, Permissions, TryLockError};
 use std::io::{self, Read, Write};
+use std::os::fd::AsFd;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
@@ -69,16 +70,30 @@ pub fn lock(dir: &Path, name: &str) -> io::Result<Option<File>> {
     Ok(Some(file))
 }
 
+fn window_lock_path(dir: &Path, name: &str) -> PathBuf {
+    dir.join(format!("{name}.window"))
+}
+
 /// Takes the lock that says a window shows a session, or `None` when one does.
 pub fn window_lock(dir: &Path, name: &str) -> io::Result<Option<File>> {
     let mut options = OpenOptions::new();
     options.write(true).create(true).truncate(false).mode(0o600);
-    let file = options.open(dir.join(format!("{name}.window")))?;
+    let file = options.open(window_lock_path(dir, name))?;
     match file.try_lock() {
         Err(TryLockError::WouldBlock) => Ok(None),
         Err(TryLockError::Error(e)) => Err(e),
         Ok(()) => Ok(Some(file)),
     }
+}
+
+/// The window lock of `name` when standard input is it: a window that starts itself again hands it over that way,
+/// so that the session stays taken in between.
+pub fn handed_window_lock(dir: &Path, name: &str) -> Option<File> {
+    let input = File::from(io::stdin().as_fd().try_clone_to_owned().ok()?);
+    let (here, there) = (input.metadata().ok()?, fs::metadata(window_lock_path(dir, name)).ok()?);
+    // Locking what is locked through this very open file succeeds; through any other it does not.
+    let same = (here.dev(), here.ino()) == (there.dev(), there.ino());
+    (same && input.try_lock().is_ok()).then_some(input)
 }
 
 /// The process of the server that holds the lock, if one does.

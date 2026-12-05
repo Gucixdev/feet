@@ -47,6 +47,9 @@ fn failed(text: String) -> io::Error {
 /// The name of a session no window shows and the lock that keeps it so.
 fn claim(dir: &std::path::Path, session: Option<&str>) -> io::Result<(String, File)> {
     if let Some(name) = session {
+        if let Some(lock) = runtime::handed_window_lock(dir, name) {
+            return Ok((name.into(), lock));
+        }
         return match runtime::window_lock(dir, name)? {
             Some(lock) => Ok((name.into(), lock)),
             None => Err(failed(format!("session {name:?} already has a window"))),
@@ -59,6 +62,17 @@ fn claim(dir: &std::path::Path, session: Option<&str>) -> io::Result<(String, Fi
         }
     }
     Err(failed("too many windows without a name".into()))
+}
+
+/// Starts this window again with its session named on the command line, so that whoever starts it once more from
+/// there, as a compositor that restores its windows does, gets the same session. Returns only if that failed.
+fn start_named(session: &str, lock: File) -> io::Error {
+    let mut args = std::env::args_os();
+    let mut again = Command::new("/proc/self/exe");
+    again.arg0(args.next().unwrap_or_else(|| "feet".into()));
+    // The first word left is `window`.
+    again.args(args.next()).arg(session).args(args).stdin(lock);
+    again.exec()
 }
 
 /// Why a window goes.
@@ -651,7 +665,12 @@ fn bind(conn: &mut Conn, registry: u32, global: &Global, version: u32) -> io::Re
 /// Shows a session in a window until one of them ends. Returns the exit code.
 pub fn run(session: Option<&str>, persist: bool, command: &[OsString]) -> io::Result<u8> {
     let dir = runtime::dir()?;
-    let (session, _lock) = claim(&dir, session)?;
+    let unnamed = session.is_none();
+    let (session, lock) = claim(&dir, session)?;
+    if unnamed {
+        return Err(start_named(&session, lock));
+    }
+    let _lock = lock;
     let (config, complaints) = config::load();
     let (font, missing) = Font::load(&config.font);
     let root = if persist { Some(store::root()?) } else { None };

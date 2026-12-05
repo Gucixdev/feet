@@ -270,7 +270,19 @@ fn closing_the_window_keeps_the_session_and_forgets_the_window() {
     let mut second_client = desktop.accept();
     second_client.ready();
     assert_eq!((first_client.app_id.as_str(), second_client.app_id.as_str()), ("feet.default", "feet.default-2"));
-    drop((first, second));
+    // The command line names the session, so that whoever starts the window again from it, as a compositor that
+    // restores its windows does, gets the same one.
+    let said = std::fs::read(format!("/proc/{}/cmdline", second.child.id())).unwrap();
+    assert!(said.ends_with(b"\0window\0default-2\0"), "{}", String::from_utf8_lossy(&said));
+    // The session stays taken through that.
+    let mut third = Process::start(&dirs, &["window", "default-2"]);
+    assert!(!third.wait().success());
+    assert!(third.errors().contains("already"), "{}", third.errors());
+    // The server it started does not keep it taken once the window is gone.
+    drop(first);
+    let again = Process::start(&dirs, &["window", "default"]);
+    desktop.accept().ready();
+    drop((again, second));
 }
 
 #[test]
