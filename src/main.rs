@@ -24,6 +24,8 @@ const USAGE: &str = "usage: feet
        feet -e CMD...
        feet window [NAME] [--no-persist] [-- CMD...]
        feet reopen
+       feet start [NAME] [--size COLSxROWS] [--no-persist] [-- CMD...]
+       feet resize [-s NAME] COLSxROWS
        feet attach [NAME] [--no-persist] [-- CMD...]
        feet kill NAME
        feet search TEXT [NAME]
@@ -32,7 +34,8 @@ const USAGE: &str = "usage: feet
        feet focus [-s NAME] PANE
        feet close [-s NAME] [-p PANE]
        feet send [-s NAME] [-p PANE] [--enter] [--] TEXT...
-       feet capture [-s NAME] [-p PANE] [--history]
+       feet capture [-s NAME] [-p PANE] [--history] [--ansi]
+       feet cursor [-s NAME] [-p PANE]
        feet run [--session NAME] [--no-persist] [-- CMD...]
        feet list
        feet wipe NAME
@@ -41,6 +44,8 @@ feet    alone, the same as feet window
 -e      a window of its own for CMD, as a desktop runs a program that needs a terminal: nothing is saved, and the
         window and the program end together. All that follows -e is the command
 window  show a session in a window of its own (without a name: default, default-2, ...)
+start   start a session that nobody shows, for a script or for later (80x24 without --size)
+resize  the size of a session nobody shows; a window or terminal that shows it sets it itself
 reopen  open again the windows that were open, each on its session
 attach  show a session (default: \"default\") in this terminal, with splits; start it if need be. Its programs go
         on running after you leave it
@@ -54,7 +59,9 @@ panes   the panes of a running session: number, * on the focused one, size, dire
 split   split a pane side by side, or with --stacked one above the other; prints the new pane's number
 focus, close   focus or close a pane
 send    type TEXT into a pane; --enter presses Enter after it
-capture print the text on a pane's screen, or with --history all of it
+capture print the text on a pane's screen, or with --history all of it. --ansi prints it row by row as the screen
+        has it, with its colours
+cursor  where the cursor of a pane is: column and row from 0, then shown or hidden
         Without -s the session is $FEET_SESSION, else \"default\". Without -p the pane is the one the command is
         typed in, else the focused one.
 
@@ -81,6 +88,7 @@ enum Invocation {
     Window { session: Option<String>, persist: bool, command: Vec<OsString> },
     Execute(Vec<OsString>),
     Reopen,
+    Start { session: String, persist: bool, size: Size, command: Vec<OsString> },
     Attach { session: String, persist: bool, command: Vec<OsString> },
     Server(server::Options),
     Kill(String),
@@ -133,6 +141,29 @@ fn or_default(session: Option<String>) -> String {
     session.unwrap_or_else(|| "default".into())
 }
 
+/// `COLSxROWS`, both at least 1.
+fn parse_cells(value: Option<OsString>) -> Result<(u16, u16), String> {
+    let text = value.ok_or("a size is missing (COLSxROWS)")?;
+    let number = |n: &str| n.parse::<u16>().ok().filter(|&n| n > 0);
+    let both = text.to_str().and_then(|t| t.split_once('x')).and_then(|(w, h)| Some((number(w)?, number(h)?)));
+    both.ok_or(format!("not a size (COLSxROWS): {text:?}"))
+}
+
+fn parse_start(args: &mut impl Iterator<Item = OsString>) -> Result<Invocation, String> {
+    let (mut session, mut persist, mut command) = (None, true, Vec::new());
+    let mut size = (80, 24);
+    while let Some(arg) = args.next() {
+        match arg.to_str() {
+            Some("--size") => size = parse_cells(args.next())?,
+            Some("--no-persist") => persist = false,
+            Some("--") => command = rest(args)?,
+            Some(word) if session.is_none() && !word.starts_with('-') => session = Some(session_name(Some(arg))?),
+            _ => return Err(format!("start: unknown argument {arg:?}")),
+        }
+    }
+    Ok(Invocation::Start { session: or_default(session), persist, size: Size::cells(size.0, size.1), command })
+}
+
 /// The arguments a client starts a server with. Not for people.
 fn parse_server(args: &mut impl Iterator<Item = OsString>) -> Result<server::Options, String> {
     let mut name = None;
@@ -160,10 +191,11 @@ fn parse_server(args: &mut impl Iterator<Item = OsString>) -> Result<server::Opt
     Ok(server::Options { name, size, persist, tied, command })
 }
 
-/// `panes`, `split`, `focus`, `close`, `send` and `capture`: what is asked of a running session.
+/// `panes`, `split`, `focus`, `close`, `send`, `capture`, `cursor` and `resize`: what is asked of a running session.
 fn parse_control(verb: &str, args: &mut impl Iterator<Item = OsString>) -> Result<Invocation, String> {
     let (mut session, mut pane) = (None, None);
-    let (mut stacked, mut enter, mut history) = (false, false, false);
+    let (mut stacked, mut enter, mut history, mut ansi) = (false, false, false, false);
+    let mut size = None;
     let mut words: Vec<OsString> = Vec::new();
     let number = |value: Option<OsString>| {
         let text = value.ok_or("a pane number is missing")?;
@@ -172,10 +204,11 @@ fn parse_control(verb: &str, args: &mut impl Iterator<Item = OsString>) -> Resul
     while let Some(arg) = args.next() {
         match arg.to_str() {
             Some("-s") => session = Some(session_name(args.next())?),
-            Some("-p") if verb != "panes" && verb != "focus" => pane = Some(number(args.next())?),
+            Some("-p") if !matches!(verb, "panes" | "focus" | "resize") => pane = Some(number(args.next())?),
             Some("--stacked") if verb == "split" => stacked = true,
             Some("--enter") if verb == "send" => enter = true,
             Some("--history") if verb == "capture" => history = true,
+            Some("--ansi") if verb == "capture" => ansi = true,
             Some("--") if verb == "send" => words.extend(args.by_ref()),
             // The first word of a text ends the options: what follows is part of it.
             _ if verb == "send" && !arg.as_encoded_bytes().starts_with(b"-") => {
@@ -183,6 +216,7 @@ fn parse_control(verb: &str, args: &mut impl Iterator<Item = OsString>) -> Resul
                 words.extend(args.by_ref());
             }
             _ if verb == "focus" && pane.is_none() => pane = Some(number(Some(arg))?),
+            _ if verb == "resize" && size.is_none() => size = Some(parse_cells(Some(arg))?),
             _ => return Err(format!("unknown argument {arg:?}")),
         }
     }
@@ -190,7 +224,7 @@ fn parse_control(verb: &str, args: &mut impl Iterator<Item = OsString>) -> Resul
     // Inside a pane the session is the one it belongs to, and its number counts there and nowhere else.
     let own = std::env::var("FEET_SESSION").ok().filter(|name| store::valid_name(name));
     let session = session.or_else(|| own.clone()).unwrap_or_else(|| "default".into());
-    if pane.is_none() && verb != "panes" && verb != "focus" && own.as_ref() == Some(&session) {
+    if pane.is_none() && !matches!(verb, "panes" | "focus" | "resize") && own.as_ref() == Some(&session) {
         pane = std::env::var("FEET_PANE").ok().and_then(|p| p.parse().ok());
     }
     let wish = match verb {
@@ -199,7 +233,12 @@ fn parse_control(verb: &str, args: &mut impl Iterator<Item = OsString>) -> Resul
         "focus" if pane.is_none() => return Err("which pane?".into()),
         "focus" => Wish::Focus,
         "close" => Wish::Close,
-        "capture" => Wish::Capture { history },
+        "capture" => Wish::Capture { history, ansi },
+        "cursor" => Wish::Cursor,
+        "resize" => {
+            let (cols, rows) = size.ok_or("a size is missing (COLSxROWS)")?;
+            Wish::Resize { cols, rows }
+        }
         _ => {
             if words.is_empty() && !enter {
                 return Err("nothing to send".into());
@@ -243,6 +282,7 @@ fn parse(mut args: impl Iterator<Item = OsString>) -> Result<Invocation, String>
             Invocation::Execute(command)
         }
         Some("reopen") => Invocation::Reopen,
+        Some("start") => parse_start(&mut args)?,
         Some("server") => Invocation::Server(parse_server(&mut args)?),
         Some("kill") => Invocation::Kill(session_name(args.next())?),
         Some("search") => {
@@ -254,7 +294,7 @@ fn parse(mut args: impl Iterator<Item = OsString>) -> Result<Invocation, String>
             let session = args.next().map(|name| session_name(Some(name))).transpose()?;
             Invocation::Search { query, session }
         }
-        Some(verb @ ("panes" | "split" | "focus" | "close" | "send" | "capture")) => {
+        Some(verb @ ("panes" | "split" | "focus" | "close" | "send" | "capture" | "cursor" | "resize")) => {
             parse_control(verb, &mut args)?
         }
         Some("list") => Invocation::List,
@@ -285,6 +325,10 @@ fn main() -> ExitCode {
         Invocation::Window { session, persist, command } => window(session.as_deref(), persist, &command),
         Invocation::Execute(command) => execute(&command),
         Invocation::Reopen => reopen(),
+        Invocation::Start { session, persist, size, command } => {
+            let wanted = Wanted { session: &session, persist, tied: false, command: &command };
+            client::start(&wanted, size).map(|()| 0)
+        }
         Invocation::Server(options) => server::run(options).map(|()| 0),
         Invocation::Kill(name) => client::kill(&name).map(|()| 0),
         Invocation::List => list().map(|()| 0),
@@ -297,7 +341,9 @@ fn main() -> ExitCode {
             found => found,
         },
         Invocation::Control { session, pane, wish } => {
-            client::ask(&session, pane, wish).and_then(|text| print_plain(&text)).map(|()| 0)
+            // The escape sequences of the colours are the server's own; what is on the screen holds none.
+            let escapes = matches!(wish, Wish::Capture { ansi: true, .. });
+            client::ask(&session, pane, wish).and_then(|text| print_filtered(&text, escapes)).map(|()| 0)
         }
         Invocation::Wipe(name) => store::root().and_then(|root| store::wipe(&root, &name)).map(|()| 0),
         Invocation::Help => writeln!(io::stdout(), "{USAGE}").map(|()| 0),
@@ -337,7 +383,13 @@ fn reopen() -> io::Result<u8> {
 
 /// Prints text that holds what programs wrote or what files are named, without anything a terminal would act on.
 fn print_plain(text: &str) -> io::Result<()> {
-    let plain = text.replace(|c: char| c.is_control() && c != '\n' && c != '\t', "\u{fffd}");
+    print_filtered(text, false)
+}
+
+/// `print_plain`, which with `escapes` lets ESC through.
+fn print_filtered(text: &str, escapes: bool) -> io::Result<()> {
+    let kept = |c: char| c == '\n' || c == '\t' || (escapes && c == '\x1b');
+    let plain = text.replace(|c: char| c.is_control() && !kept(c), "\u{fffd}");
     io::stdout().lock().write_all(plain.as_bytes())
 }
 

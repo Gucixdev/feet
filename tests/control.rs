@@ -6,7 +6,7 @@ use std::io::{BufRead, BufReader};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-use common::{Dirs, Feet, BIN};
+use common::{files, Dirs, Feet, BIN};
 
 /// A server of its own on a terminal this size, with nobody attached.
 fn serve(dirs: &Dirs, session: &str, cols: u32, rows: u32) {
@@ -324,5 +324,52 @@ fn what_was_on_the_screen_before_a_restore_can_still_be_scrolled_to() {
         pull_the_plug(&dirs, session);
         serve(&dirs, session, 80, 24);
         assert_eq!(old_lines(&dirs, session), want, "{session}: after another restore");
+    }
+}
+
+/// What `capture --ansi` shows once the screen ends with `last`.
+fn screen(dirs: &Dirs, session: &str, last: &str) -> String {
+    let capture = || feet(dirs, &["capture", "-s", session, "--ansi"]);
+    wait_for(last, capture, |screen| screen.ends_with(last))
+}
+
+#[test]
+fn a_session_is_started_without_anybody_showing_it_in_a_size_asked_for() {
+    let dirs = Dirs::new();
+    let script = "printf '\\033[1;31mred\\033[0m plain\\n  \\033[44m  \\033[0m\\nabcdefghijKL\\033[?25l'; exec sleep 100";
+    assert_eq!(feet(&dirs, &["start", "s", "--size", "10x6", "--no-persist", "--", "/bin/sh", "-c", script]), "");
+    // Row by row, as the screen has it, with the colours.
+    let shown = screen(&dirs, "s", "KL\n");
+    assert_eq!(shown, "\x1b[0;1;31mred\x1b[0m plain\n  \x1b[0;44m  \x1b[0m\nabcdefghij\nKL\n");
+    // Without them it is text, and a wrapped line is one.
+    assert_eq!(feet(&dirs, &["capture", "-s", "s"]), "red plain\n\nabcdefghijKL\n");
+    assert_eq!(feet(&dirs, &["cursor", "-s", "s"]), "2 3 hidden\n");
+    assert_eq!(panes(&dirs, "s"), [pane("0", true, "10x6")]);
+
+    let again = feet_in(&dirs, &[], &["start", "s", "--", "true"]);
+    assert_eq!(again.code, 1);
+    assert!(again.err.contains("running already"), "{}", again.err);
+    assert_eq!(files(&dirs.state), Vec::<std::path::PathBuf>::new());
+}
+
+#[test]
+fn a_session_nobody_shows_is_resized_from_the_command_line() {
+    let dirs = Dirs::new();
+    feet(&dirs, &["start", "--size", "20x5"]);
+    run_in(&dirs, "default", "0", "stty size", "5 20");
+    feet(&dirs, &["resize", "33x7"]);
+    run_in(&dirs, "default", "0", "clear; stty size", "7 33");
+    assert!(feet(&dirs, &["cursor"]).ends_with(" shown\n"));
+
+    // A terminal that shows it gives it its size.
+    let mut attached = Feet::start(&dirs, &["attach"]);
+    wait_for("the attached size", || feet(&dirs, &["panes"]), |listed| listed.contains("80x24"));
+    let refused = feet_in(&dirs, &[], &["resize", "33x7"]);
+    assert_eq!(refused.code, 1);
+    assert!(refused.err.contains("sets its size"), "{}", refused.err);
+    attached.kill();
+
+    for args in [&["resize"][..], &["resize", "0x5"], &["resize", "5"], &["start", "--size", "5x"], &["cursor", "x"]] {
+        assert_eq!(feet_in(&dirs, &[], args).code, 2, "{args:?}");
     }
 }

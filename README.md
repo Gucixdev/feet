@@ -87,7 +87,14 @@ feet split -s work --stacked        # prints the new pane's number
 feet focus -s work 2
 feet send -s work -p 2 --enter 'make'
 feet capture -s work -p 2 --history # the text of a pane
+feet capture -s work --ansi         # the screen row by row, with its colours
+feet cursor -s work                 # column and row from 0, shown or hidden
+feet start job --size 100x30 -- make   # a session nobody shows; attach later or never
+feet resize -s job 60x20            # its size, while nobody shows it
 ```
+
+A script that drove tmux for this needs only these: `start`, `send`, `capture`, `cursor`, `resize`, `kill`. `send`
+types bytes as they are, so keys are written as the escape sequences a terminal would send.
 
 There are no tabs.
 

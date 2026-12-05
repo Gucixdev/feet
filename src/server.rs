@@ -161,6 +161,18 @@ impl Live {
         search::lines((from..rows).filter_map(|i| self.line(self.history.first() + i as u64)))
     }
 
+    /// The rows of the screen, or from the oldest row of the history on, each as it is, with its colours.
+    fn rows_with_colours(&self, history: bool) -> Vec<String> {
+        let rows = self.history.len() + self.pane.term.grid().rows();
+        let from = if history { 0 } else { self.history.len() };
+        let shown = |row: Row| {
+            let mut bytes = Vec::new();
+            row.render(&mut bytes);
+            String::from_utf8_lossy(&bytes).into_owned()
+        };
+        (from..rows).filter_map(|i| self.line(self.history.first() + i as u64)).map(shown).collect()
+    }
+
     /// The text from one cell to another, both included. A row that goes on in the next gets no line break.
     fn text_between(&self, from: (u64, u16), to: (u64, u16)) -> String {
         let (from, to) = (from.min(to), from.max(to));
@@ -698,8 +710,8 @@ impl Server {
                     return Err("the program in the pane is not reading its input".into());
                 }
             }
-            Wish::Capture { history } => {
-                let mut lines = live.lines(history);
+            Wish::Capture { history, ansi } => {
+                let mut lines = if ansi { live.rows_with_colours(history) } else { live.lines(history) };
                 let written = lines.iter().rposition(|l| !l.is_empty()).map_or(0, |last| last + 1);
                 lines.truncate(written);
                 // When it is too much, the newest is what is kept.
@@ -718,6 +730,21 @@ impl Server {
                     search::matches(&mut found, &query, &self.name, id, &live.lines(true));
                 }
                 return Ok(found);
+            }
+            Wish::Resize { cols, rows } => {
+                if self.viewer.is_some() {
+                    return Err("a window or terminal that shows the session sets its size".into());
+                }
+                let (cell_w, cell_h) = (self.size.cell_w, self.size.cell_h);
+                let (width, height) = (u32::from(cols) * cell_w, u32::from(rows) * cell_h);
+                self.size = Size { width, height, cell_w, cell_h }.clamped();
+                self.resize_panes();
+            }
+            Wish::Cursor => {
+                let term = &live.pane.term;
+                let cursor = term.grid().cursor;
+                let seen = if term.modes().cursor_visible { "shown" } else { "hidden" };
+                return Ok(format!("{} {} {seen}\n", cursor.x, cursor.y));
             }
         }
         Ok(String::new())

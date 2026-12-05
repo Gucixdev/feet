@@ -89,6 +89,15 @@ pub fn connect_or_start(wanted: &Wanted, size: Size) -> io::Result<(Wire, bool)>
     }
 }
 
+/// Starts the server of a session, with nobody showing it.
+pub fn start(wanted: &Wanted, size: Size) -> io::Result<()> {
+    let dir = runtime::dir()?;
+    if runtime::connect(&dir, wanted.session)?.is_some() || !start_server(wanted, size)? {
+        return Err(failed(format!("session {:?} is running already", wanted.session)));
+    }
+    Ok(())
+}
+
 /// Ends the server of a session and waits until it is gone. What is saved stays.
 pub fn kill(session: &str) -> io::Result<()> {
     let dir = runtime::dir()?;

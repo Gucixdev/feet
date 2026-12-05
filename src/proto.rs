@@ -107,12 +107,21 @@ pub enum Wish {
     Focus,
     /// Bytes for the pane's program, as if typed.
     Send(Vec<u8>),
-    /// The text on the pane's screen, or with all of its history.
+    /// The text on the pane's screen, or with all of its history. With `ansi` it comes row by row as the screen has
+    /// it, with the escape sequences of its colours; without, a wrapped line is one line.
     Capture {
         history: bool,
+        ansi: bool,
     },
     /// The lines of every pane that have this text.
     Search(String),
+    /// The size of a session that nobody shows.
+    Resize {
+        cols: u16,
+        rows: u16,
+    },
+    /// Where the pane's cursor is: column and row from 0, then `shown` or `hidden`.
+    Cursor,
 }
 
 impl Wish {
@@ -126,11 +135,18 @@ impl Wish {
                 out.push(4);
                 put_bytes(out, bytes);
             }
-            Wish::Capture { history } => out.extend_from_slice(&[5, u8::from(*history)]),
+            // A code of its own for `ansi`: a server that does not know it says nothing instead of something else.
+            Wish::Capture { history, ansi } => out.extend_from_slice(&[if *ansi { 7 } else { 5 }, u8::from(*history)]),
             Wish::Search(query) => {
                 out.push(6);
                 put_bytes(out, query.as_bytes());
             }
+            Wish::Resize { cols, rows } => {
+                out.push(8);
+                put16(out, *cols);
+                put16(out, *rows);
+            }
+            Wish::Cursor => out.push(9),
         }
     }
 
@@ -141,8 +157,10 @@ impl Wish {
             2 => Wish::Close,
             3 => Wish::Focus,
             4 => Wish::Send(input.bytes()?.to_vec()),
-            5 => Wish::Capture { history: get8(input)? != 0 },
+            code @ (5 | 7) => Wish::Capture { history: get8(input)? != 0, ansi: code == 7 },
             6 => Wish::Search(get_text(input)?),
+            8 => Wish::Resize { cols: get16(input)?, rows: get16(input)? },
+            9 => Wish::Cursor,
             _ => return None,
         })
     }
@@ -652,7 +670,10 @@ mod tests {
             ToServer::Control { pane: Some(u32::MAX), wish: Wish::Close },
             ToServer::Control { pane: Some(2), wish: Wish::Focus },
             ToServer::Control { pane: None, wish: Wish::Send(b"ls\r\x00".to_vec()) },
-            ToServer::Control { pane: None, wish: Wish::Capture { history: true } },
+            ToServer::Control { pane: None, wish: Wish::Capture { history: true, ansi: false } },
+            ToServer::Control { pane: None, wish: Wish::Capture { history: false, ansi: true } },
+            ToServer::Control { pane: None, wish: Wish::Resize { cols: 300, rows: 1 } },
+            ToServer::Control { pane: Some(1), wish: Wish::Cursor },
             ToServer::Control { pane: None, wish: Wish::Search("zażółć".into()) },
         ];
         for message in to_server {
