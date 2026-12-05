@@ -215,6 +215,8 @@ fn t1_alternate_screen() {
         assert_eq!(feed(&mut t, format!("\x1b[?{mode}h\r\na\r\nb\x1b[?{mode}l").as_bytes()), []);
         assert_eq!(screen(&t), ["main"]);
     }
+    // 1048 saves and restores the cursor alone.
+    assert_eq!(cursor(&term(5, 2, "ab\x1b[?1048h\r\ncd\x1b[?1048l")), (2, 0));
 }
 
 #[test]

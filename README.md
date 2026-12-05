@@ -38,8 +38,12 @@ feet window work --no-persist       # reads and saves nothing
 
 A session name is 1 to 64 of `A-Z a-z 0-9 . _ -` and does not start with `.` or `-`. `feet --help` lists everything.
 
-To get the windows back by themselves under finedesktop, put an executable file with the line `exec feet reopen` into
-`~/.config/finedesktop/autostart/`. This has not been tried together with finedesktop's own session restore.
+Under finedesktop nothing has to be set up: its own session restore (`restore = on`, the default) starts the windows
+again, each on its session. It needs `feet` on the `PATH` finedesktop runs with. A window opened as plain `feet window`
+starts itself again as `feet window NAME` so that this works. With `restore = off`, or under another compositor, put an
+executable file with the line `exec feet reopen` into the autostart folder (for finedesktop
+`~/.config/finedesktop/autostart/`). Having both does not double any window, but finedesktop only places the windows it
+started itself, so those `feet reopen` opens first may land elsewhere.
 
 ### Keys in a window
 
@@ -96,7 +100,7 @@ again. A restored pane shows what was saved, a dim `── restored YYYY-MM-DD H
 directory the old one was in (`$HOME` if that directory is gone).
 
 **Where** a window sits on the screen is decided by the compositor, so `feet reopen` can open windows in another
-order. Putting them back in place needs work in finedesktop.
+order. finedesktop's session restore puts a window it starts back on its tag.
 
 | event | what you get back |
 |---|---|
@@ -133,11 +137,13 @@ then may be old and may still hold text you cleared afterwards.
 
 ## Limits
 
-- The window is drawn by the CPU into shared memory (`wl_shm`). One measurement (release build): a full repaint of
-  320x83 cells at 1920x1080 took 8 ms in the median and 10 ms at worst. This is only the drawing: programs in a pane
-  use the GPU as in any terminal (tried with a small CUDA program under `feet run` and `feet attach`).
-- Tried as a window in a virtual machine under finedesktop, with software rendering. Not tried on a real desktop with
-  its own graphics driver.
+- The window is drawn by the CPU into shared memory (`wl_shm`). Two measurements (release build): a full repaint of
+  320x83 cells at 1920x1080 took 8 to 9 ms in the median and 10 ms at worst. This is only the drawing: programs in a
+  pane use the GPU as in any terminal (tried on 2026-12-05 with a small CUDA program under `feet run` and in a pane of a
+  session).
+- Tried as a window in a virtual machine under finedesktop with software rendering (2026-12-05): typing with the Polish
+  layout, splits, focus, borders, selection, copy and paste, the wheel, closing, logging out, and the machine stopped
+  without warning. Not tried on a real desktop with its own graphics driver, nor with a real power cut.
 - Character widths come from a table made from Unicode 16.0. Combining characters are kept, but emoji built from
   several code points may take a different width than in the terminal around feet.
 - Saving slows down bulk output. One measurement from the first version (`feet run`, release build, btrfs): a million
@@ -151,7 +157,10 @@ cargo test --offline --features window    # with the window, against a stand-in 
 ```
 
 They run feet on real pseudo-terminals with their own temporary state, runtime and config directories, and never
-connect to the running desktop. They need `/bin/sh`, `seq`, `yes`, `head`, `sleep`, `stty`, `clear` and `xkbcli`.
+connect to the running desktop. They need `/bin/sh`, `seq`, `yes`, `head`, `sleep`, `stty`, `clear` and `xkbcli`; the
+test that another user is refused also needs `unshare`, `setpriv`, `python3` and a range in `/etc/subuid`. How long
+drawing takes is measured by `cargo test --release --offline --features window --test window_parts -- --ignored
+--nocapture`.
 
 ## Licence
 
