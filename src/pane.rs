@@ -43,6 +43,8 @@ impl Saver {
 
     fn take(&mut self, event: Event<'_>) {
         self.keep(|store| match event {
+            // What a restore put back on the screen is on the disk already.
+            Event::Row(row) if row.saved => Ok(()),
             Event::Row(row) => store.push(row),
             Event::Clear => store.clear(),
         });

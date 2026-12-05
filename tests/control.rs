@@ -285,3 +285,44 @@ fn nothing_printed_for_the_command_line_can_steer_a_terminal() {
         assert!(!text.chars().any(|c| c.is_control() && c != '\n' && c != '\t'), "{text:?}");
     }
 }
+
+/// Kills the server of a session as the power going off would, and waits until it is gone.
+fn pull_the_plug(dirs: &Dirs, session: &str) {
+    // Longer than the time between two snapshots and between two syncs.
+    std::thread::sleep(Duration::from_millis(1500));
+    let pid = std::fs::read_to_string(dirs.runtime.join(format!("feet/{session}.lock"))).unwrap();
+    let kill = format!("kill -9 {}", pid.trim());
+    assert!(Command::new("/bin/sh").args(["-c", &kill]).status().unwrap().success());
+    wait_for("the end", || feet(dirs, &["list"]), |l| !l.contains("running"));
+}
+
+/// The lines of a pane's whole history that begin with `old-`.
+fn old_lines(dirs: &Dirs, session: &str) -> Vec<String> {
+    let all = feet(dirs, &["capture", "-s", session, "--history"]);
+    all.lines().filter(|l| l.starts_with("old-")).map(str::to_string).collect()
+}
+
+/// The rows a restore puts back on the screen can still be scrolled to after they have left it, and after the
+/// screen was erased or reset.
+#[test]
+fn what_was_on_the_screen_before_a_restore_can_still_be_scrolled_to() {
+    let want: Vec<String> = (1..=40).map(|i| format!("old-{i}")).collect();
+    for (session, then) in [
+        ("scrolled", "seq 1 100 | sed s/^/new-/"),
+        ("erased", "printf '\\033[H\\033[2J'"),
+        ("reset", "printf '\\033c'"),
+    ] {
+        let dirs = Dirs::new();
+        serve(&dirs, session, 80, 24);
+        run_in(&dirs, session, "0", "seq 1 40 | sed s/^/old-/", "old-40");
+        pull_the_plug(&dirs, session);
+        serve(&dirs, session, 80, 24);
+        assert_eq!(old_lines(&dirs, session), want, "{session}: right after the restore");
+        run_in(&dirs, session, "0", &format!("{then}; echo end-$((6*7))"), "end-42");
+        assert_eq!(old_lines(&dirs, session), want, "{session}: after more");
+        // Nor are they saved a second time.
+        pull_the_plug(&dirs, session);
+        serve(&dirs, session, 80, 24);
+        assert_eq!(old_lines(&dirs, session), want, "{session}: after another restore");
+    }
+}

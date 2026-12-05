@@ -18,7 +18,9 @@ const LINE_DRAWING: &str = "◆▒␉␌␍␊°±␤␋┘┐┌└┼⎺⎻─
 
 #[derive(Debug)]
 pub enum Event<'a> {
-    /// A row scrolled off the top of the primary screen.
+    /// A row scrolled off the top of the primary screen. One marked `saved` was put on the screen by a restore and
+    /// the history on disk has it already; it also comes when the whole screen is erased, because it can still be
+    /// scrolled to.
     Row(&'a Row),
     /// The history was erased. Everything before this event is gone.
     Clear,
@@ -189,11 +191,7 @@ impl Term {
     /// the alternate one themselves.
     pub fn reflow(&mut self, cols: usize, rows: usize, sink: &mut Sink<'_>) {
         let (cols, rows) = clamp_size(cols, rows);
-        self.primary.reflow(cols, rows, |row| {
-            if !row.saved {
-                sink(Event::Row(row));
-            }
-        });
+        self.primary.reflow(cols, rows, |row| sink(Event::Row(row)));
         if self.on_alternate {
             // Where the cursor goes back to when the full-screen program is done.
             self.saved[0].cursor = self.primary.cursor;
@@ -203,11 +201,7 @@ impl Term {
 
     pub fn resize(&mut self, cols: usize, rows: usize, sink: &mut Sink<'_>) {
         let (cols, rows) = clamp_size(cols, rows);
-        self.primary.resize(cols, rows, |row| {
-            if !row.saved {
-                sink(Event::Row(row));
-            }
-        });
+        self.primary.resize(cols, rows, |row| sink(Event::Row(row)));
         self.resize_rest(cols, rows);
     }
 
@@ -230,7 +224,7 @@ impl Term {
         let style = self.blank();
         let keep = !self.on_alternate && self.primary.top == 0;
         self.grid_mut().scroll_up(n, style, |row| {
-            if keep && !row.saved {
+            if keep {
                 sink(Event::Row(row));
             }
         });
@@ -374,8 +368,16 @@ impl Term {
         self.grid_mut().cursor = cursor;
     }
 
+    /// To be called before the whole primary screen is blanked: what a restore put on it is history, and stays.
+    fn release_restored(&self, sink: &mut Sink<'_>) {
+        for line in self.primary.lines.iter().filter(|line| line.saved) {
+            sink(Event::Row(line));
+        }
+    }
+
     /// RIS. The screen is blanked and the history is left alone.
-    fn full_reset(&mut self) {
+    fn full_reset(&mut self, sink: &mut Sink<'_>) {
+        self.release_restored(sink);
         let mut fresh = Term::new(self.primary.cols, self.primary.rows());
         fresh.title = std::mem::take(&mut self.title);
         fresh.osc7_dir = self.osc7_dir.take();
@@ -406,7 +408,7 @@ impl Term {
                 let x = self.grid().cursor.x;
                 self.tabs[x] = true;
             }
-            ([], b'c') => self.full_reset(),
+            ([], b'c') => self.full_reset(sink),
             ([], b'=') => self.modes.app_keypad = true,
             ([], b'>') => self.modes.app_keypad = false,
             ([b'('], set) => self.pen.graphics[0] = set == b'0',
@@ -468,6 +470,10 @@ impl Term {
     }
 
     fn erase_display(&mut self, how: u16, sink: &mut Sink<'_>) {
+        let home = (self.grid().cursor.x, self.grid().cursor.y) == (0, 0);
+        if !self.on_alternate && (how == 2 || (how == 0 && home)) {
+            self.release_restored(sink);
+        }
         let blank = self.blank();
         let grid = self.grid_mut();
         let (x, y, cols, rows) = (grid.cursor.x, grid.cursor.y, grid.cols, grid.rows());
