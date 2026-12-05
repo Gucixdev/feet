@@ -10,8 +10,9 @@ directory come back.
 
 ## Install
 
-Linux and Rust 1.89 or newer. `./install` builds offline, so the crates have to be in the cargo cache already. The
-window uses [lazyUI-rs](../../lazyUI-rs) from the folder beside `finedistro`; cargo wants that folder to be there
+Linux and Rust 1.89 or newer. `./install` builds offline, so the crates have to be in the cargo cache already; run
+`cargo fetch --locked` once on a new machine. The window uses
+[lazyUI-rs](https://github.com/Gucixdev/lazyUI-rs), pinned to one commit in `Cargo.toml`. Cargo wants it in the cache
 even for a build without the window.
 
 ```sh

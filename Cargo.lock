@@ -612,6 +612,7 @@ dependencies = [
 [[package]]
 name = "lazyui"
 version = "0.1.0"
+source = "git+https://github.com/Gucixdev/lazyUI-rs?rev=0d4fa0f3917d56684f1a341c32113f73f67e0ffd#0d4fa0f3917d56684f1a341c32113f73f67e0ffd"
 dependencies = [
  "fontdue",
  "libc",
