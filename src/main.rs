@@ -20,7 +20,9 @@ use feet::server;
 use feet::store::{self, Store};
 use feet::vt::term::Term;
 
-const USAGE: &str = "usage: feet window [NAME] [--no-persist] [-- CMD...]
+const USAGE: &str = "usage: feet
+       feet -e CMD...
+       feet window [NAME] [--no-persist] [-- CMD...]
        feet reopen
        feet attach [NAME] [--no-persist] [-- CMD...]
        feet kill NAME
@@ -35,6 +37,9 @@ const USAGE: &str = "usage: feet window [NAME] [--no-persist] [-- CMD...]
        feet list
        feet wipe NAME
 
+feet    alone, the same as feet window
+-e      a window of its own for CMD, as a desktop runs a program that needs a terminal: nothing is saved, and the
+        window and the program end together. All that follows -e is the command
 window  show a session in a window of its own (without a name: default, default-2, ...)
 reopen  open again the windows that were open, each on its session
 attach  show a session (default: \"default\") in this terminal, with splits; start it if need be. Its programs go
@@ -74,6 +79,7 @@ const MAX_PENDING_INPUT: usize = 64 * 1024;
 enum Invocation {
     Run { session: String, persist: bool, command: Vec<OsString> },
     Window { session: Option<String>, persist: bool, command: Vec<OsString> },
+    Execute(Vec<OsString>),
     Reopen,
     Attach { session: String, persist: bool, command: Vec<OsString> },
     Server(server::Options),
@@ -131,7 +137,7 @@ fn or_default(session: Option<String>) -> String {
 fn parse_server(args: &mut impl Iterator<Item = OsString>) -> Result<server::Options, String> {
     let mut name = None;
     let mut size = Size::cells(80, 24);
-    let (mut persist, mut command) = (true, Vec::new());
+    let (mut persist, mut tied, mut command) = (true, false, Vec::new());
     while let Some(arg) = args.next() {
         let mut value = || args.next().and_then(|v| v.into_string().ok()).ok_or("server: a value is missing");
         let number = |v: &str| v.parse::<u32>().map_err(|_| format!("server: {v:?} is not a number"));
@@ -145,12 +151,13 @@ fn parse_server(args: &mut impl Iterator<Item = OsString>) -> Result<server::Opt
                 (size.cell_w, size.cell_h) = (number(w)?, number(h)?);
             }
             Some("--no-persist") => persist = false,
+            Some("--tied") => tied = true,
             Some("--") => command = rest(args)?,
             _ => return Err(format!("server: unknown argument {arg:?}")),
         }
     }
     let name = name.ok_or("server: no --session")?;
-    Ok(server::Options { name, size, persist, command })
+    Ok(server::Options { name, size, persist, tied, command })
 }
 
 /// `panes`, `split`, `focus`, `close`, `send` and `capture`: what is asked of a running session.
@@ -212,7 +219,9 @@ fn parse_control(verb: &str, args: &mut impl Iterator<Item = OsString>) -> Resul
 }
 
 fn parse(mut args: impl Iterator<Item = OsString>) -> Result<Invocation, String> {
-    let first = args.next().ok_or("no command given")?;
+    let Some(first) = args.next() else {
+        return Ok(Invocation::Window { session: None, persist: true, command: Vec::new() });
+    };
     let invocation = match first.to_str() {
         Some("run") => {
             let (session, persist, command) = parse_session("run", &mut args)?;
@@ -225,6 +234,13 @@ fn parse(mut args: impl Iterator<Item = OsString>) -> Result<Invocation, String>
         Some("window") => {
             let (session, persist, command) = parse_session("window", &mut args)?;
             Invocation::Window { session, persist, command }
+        }
+        Some("-e") => {
+            let command: Vec<OsString> = args.by_ref().collect();
+            if command.is_empty() {
+                return Err("no command after -e".into());
+            }
+            Invocation::Execute(command)
         }
         Some("reopen") => Invocation::Reopen,
         Some("server") => Invocation::Server(parse_server(&mut args)?),
@@ -264,9 +280,10 @@ fn main() -> ExitCode {
     let result = match invocation {
         Invocation::Run { session, persist, command } => run(&session, persist, &command),
         Invocation::Attach { session, persist, command } => {
-            client::attach(&Wanted { session: &session, persist, command: &command })
+            client::attach(&Wanted { session: &session, persist, tied: false, command: &command })
         }
         Invocation::Window { session, persist, command } => window(session.as_deref(), persist, &command),
+        Invocation::Execute(command) => execute(&command),
         Invocation::Reopen => reopen(),
         Invocation::Server(options) => server::run(options).map(|()| 0),
         Invocation::Kill(name) => client::kill(&name).map(|()| 0),
@@ -296,7 +313,7 @@ fn main() -> ExitCode {
 }
 
 #[cfg(feature = "window")]
-use feet::window::app::{reopen, run as window};
+use feet::window::app::{execute, reopen, run as window};
 
 #[cfg(not(feature = "window"))]
 fn without_window() -> io::Result<u8> {
@@ -305,6 +322,11 @@ fn without_window() -> io::Result<u8> {
 
 #[cfg(not(feature = "window"))]
 fn window(_: Option<&str>, _: bool, _: &[OsString]) -> io::Result<u8> {
+    without_window()
+}
+
+#[cfg(not(feature = "window"))]
+fn execute(_: &[OsString]) -> io::Result<u8> {
     without_window()
 }
 

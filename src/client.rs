@@ -25,6 +25,8 @@ const MAX_UNSENT: usize = 1 << 20;
 pub struct Wanted<'a> {
     pub session: &'a str,
     pub persist: bool,
+    /// The session ends with the client that shows it.
+    pub tied: bool,
     /// Runs in the focused pane in place of a shell; empty for a shell.
     pub command: &'a [OsString],
 }
@@ -42,6 +44,9 @@ fn start_server(wanted: &Wanted, size: Size) -> io::Result<bool> {
     server.args(["--cell", &format!("{}x{}", size.cell_w, size.cell_h)]);
     if !wanted.persist {
         server.arg("--no-persist");
+    }
+    if wanted.tied {
+        server.arg("--tied");
     }
     if !wanted.command.is_empty() {
         server.arg("--").args(wanted.command);

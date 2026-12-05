@@ -402,6 +402,62 @@ fn a_session_has_one_window_and_an_unsaved_one_is_not_listed() {
 }
 
 #[test]
+fn as_the_terminal_of_a_desktop_feet_alone_opens_a_window() {
+    let (dirs, desktop) = setup();
+    let process = Process::start(&dirs, &[]);
+    let mut client = desktop.accept();
+    client.ready();
+    assert_eq!(client.app_id, "feet.default");
+    drop(process);
+}
+
+#[test]
+fn a_command_after_e_has_a_window_of_its_own_and_ends_with_it() {
+    let (dirs, desktop) = setup();
+    let out = dirs.work.join("out");
+    // What follows the command is its own, also when it looks like an option of feet.
+    let script = format!("printf '%s|' \"$@\" >'{}'; exec sleep 100", out.display());
+    let args = ["-e", "/bin/sh", "-c", &script, "sh", "--no-persist", "-e", "a b"];
+    let mut process = Process::start(&dirs, &args);
+    let mut client = desktop.accept();
+    client.ready();
+    wait_for_file(&mut client, &out, "--no-persist|-e|a b|");
+    assert_eq!(client.app_id, "feet");
+    // Whoever starts the window again from its command line, as a restoring compositor does, gets the command.
+    let said = std::fs::read(format!("/proc/{}/cmdline", process.child.id())).unwrap();
+    assert!(said.ends_with(b"\0--no-persist\0-e\0a b\0"), "{}", String::from_utf8_lossy(&said));
+
+    // A second one is a session of its own.
+    let second_out = dirs.work.join("second");
+    let script = format!("echo two >'{}'; exec sleep 100", second_out.display());
+    let second = Process::start(&dirs, &["-e", "/bin/sh", "-c", &script]);
+    let mut second_client = desktop.accept();
+    second_client.ready();
+    wait_for_file(&mut second_client, &second_out, "two\n");
+
+    let pid = server_pid(&dirs, "cmd-1");
+    client.close();
+    assert!(process.wait().success(), "{}", process.errors());
+    wait_for("the program's server to end", || !std::path::Path::new(&format!("/proc/{pid}/exe")).exists());
+    // Nothing of it was saved or listed.
+    assert_eq!(listed(&dirs), [""; 0]);
+    assert!(!dirs.session("cmd-1").exists());
+
+    // A window that is killed takes its program with it all the same.
+    let pid = server_pid(&dirs, "cmd-2");
+    drop(second);
+    wait_for("the second server to end", || !std::path::Path::new(&format!("/proc/{pid}/exe")).exists());
+}
+
+#[test]
+fn e_without_a_command_is_refused() {
+    let (dirs, _desktop) = setup();
+    let mut process = Process::start(&dirs, &["-e"]);
+    assert_eq!(process.wait().code(), Some(2));
+    assert!(process.errors().contains("no command after -e"), "{}", process.errors());
+}
+
+#[test]
 fn on_an_output_of_scale_2_every_dot_is_two_pixels_wide_and_high() {
     let (dirs, mut desktop) = setup();
     desktop.output = true;

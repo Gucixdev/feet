@@ -45,6 +45,8 @@ pub struct Options {
     pub name: String,
     pub size: Size,
     pub persist: bool,
+    /// The session ends when the client that shows it goes and none takes its place.
+    pub tied: bool,
     /// Runs in the focused pane in place of a shell; empty for a shell.
     pub command: Vec<OsString>,
 }
@@ -279,6 +281,9 @@ struct Server {
     next_client: u64,
     /// The client that shows the session.
     viewer: Option<u64>,
+    tied: bool,
+    /// A client has shown the session at some time.
+    shown_once: bool,
     shown: Shown,
     stale: bool,
     last_view: Instant,
@@ -356,6 +361,8 @@ impl Server {
             clients: Vec::new(),
             next_client: 0,
             viewer: None,
+            tied: options.tied,
+            shown_once: false,
             shown: Shown::default(),
             stale: false,
             last_view: Instant::now(),
@@ -745,6 +752,7 @@ impl Server {
                     old.bye("detached: the session was attached elsewhere", 0);
                 }
                 self.viewer = Some(id);
+                self.shown_once = true;
                 self.shown = Shown::default();
                 self.size = size.clamped();
                 self.resize_panes();
@@ -991,6 +999,9 @@ impl Server {
                 wait = wait.min(soon);
             }
             self.send_and_drop();
+            if self.tied && self.shown_once && self.viewer.is_none() && !self.done {
+                self.end("the window of the session is gone", 0);
+            }
             if self.done {
                 break;
             }

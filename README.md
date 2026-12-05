@@ -20,11 +20,14 @@ even for a build without the window.
 ./install rollback     # undoes the last install
 ```
 
-`BINDIR` picks another folder. Sessions that are running keep the binary they were started with.
+`BINDIR` picks another folder. Sessions that are running keep the binary they were started with. The install also writes
+`~/.local/share/applications/feet.desktop`, so menus and settings list feet among the terminals.
 
 ## Use
 
 ```sh
+feet                                # the same as feet window
+feet -e frost notes.txt             # a window of its own for one program: nothing is saved, both end together
 feet window                         # a window: "default", or default-2, ... when that one is shown already
 feet window work                    # a window on the session "work"
 feet reopen                         # after a login: every window that was open, each on its session
@@ -35,6 +38,10 @@ feet wipe work                      # removes what is saved for a session
 feet run --session work             # one pane inside this terminal, without a server
 feet window work --no-persist       # reads and saves nothing
 ```
+
+`feet -e` is for a desktop or a script that needs a terminal for a program: all that follows `-e` is the command, the
+window's application id is `feet`, and its session (`cmd-1`, `cmd-2`, ...) ends when the window closes. A window made
+by `feet` or `feet window` is the other kind: closing it leaves the session running, and the next one shows it again.
 
 A session name is 1 to 64 of `A-Z a-z 0-9 . _ -` and does not start with `.` or `-`. `feet --help` lists everything.
 

@@ -39,6 +39,8 @@ const ROWS: u32 = 24;
 const NOTICE: Duration = Duration::from_secs(10);
 /// Windows without a name are of these sessions: `default`, `default-2`, and so on.
 const MOST_UNNAMED: u32 = 99;
+/// Windows made for one command are of the sessions `cmd-1`, `cmd-2`, and so on.
+const MOST_COMMANDS: u32 = 999;
 
 fn failed(text: String) -> io::Error {
     io::Error::other(text)
@@ -64,14 +66,27 @@ fn claim(dir: &std::path::Path, session: Option<&str>) -> io::Result<(String, Fi
     Err(failed("too many windows without a name".into()))
 }
 
+/// A session for one command: no window shows it and no server has it.
+fn claim_new(dir: &std::path::Path) -> io::Result<(String, File)> {
+    for number in 1..=MOST_COMMANDS {
+        let name = format!("cmd-{number}");
+        let Some(lock) = runtime::window_lock(dir, &name)? else { continue };
+        // Taken and given back at once: it only says that no server is running, or still ending.
+        if runtime::lock(dir, &name)?.is_some() {
+            return Ok((name, lock));
+        }
+    }
+    Err(failed("too many windows for commands".into()))
+}
+
 /// Starts this window again with its session named on the command line, so that whoever starts it once more from
 /// there, as a compositor that restores its windows does, gets the same session. Returns only if that failed.
 fn start_named(session: &str, lock: File) -> io::Error {
     let mut args = std::env::args_os();
     let mut again = Command::new("/proc/self/exe");
     again.arg0(args.next().unwrap_or_else(|| "feet".into()));
-    // The first word left is `window`.
-    again.args(args.next()).arg(session).args(args).stdin(lock);
+    // What is left starts with `window`, or is nothing when feet was started alone.
+    again.arg("window").arg(session).args(args.skip(1)).stdin(lock);
     again.exec()
 }
 
@@ -671,6 +686,23 @@ pub fn run(session: Option<&str>, persist: bool, command: &[OsString]) -> io::Re
         return Err(start_named(&session, lock));
     }
     let _lock = lock;
+    let title = format!("feet: {session}");
+    // The compositor can tell the windows apart, and place each again, by this name.
+    let app_id = format!("feet.{session}");
+    show(Wanted { session: &session, persist, tied: false, command }, &title, &app_id)
+}
+
+/// Runs a command in a window of its own: nothing is saved, and the two end together. Returns the exit code.
+pub fn execute(command: &[OsString]) -> io::Result<u8> {
+    let (session, _lock) = claim_new(&runtime::dir()?)?;
+    let program = command.first().map(std::path::Path::new).and_then(|p| p.file_name()).unwrap_or_default();
+    let title = format!("feet: {}", program.to_string_lossy());
+    // One name for all of them: what restores windows starts each again from its command line.
+    show(Wanted { session: &session, persist: false, tied: true, command }, &title, "feet")
+}
+
+fn show(wanted: Wanted, title: &str, app_id: &str) -> io::Result<u8> {
+    let (session, persist) = (wanted.session.to_string(), wanted.persist);
     let (config, complaints) = config::load();
     let (font, missing) = Font::load(&config.font);
     let root = if persist { Some(store::root()?) } else { None };
@@ -680,10 +712,7 @@ pub fn run(session: Option<&str>, persist: bool, command: &[OsString]) -> io::Re
     let (registry, globals) = registry(&mut conn)?;
     let size = root.as_deref().and_then(|root| store::window_size(root, &session));
     let size = size.unwrap_or((COLS * font.width(), ROWS * font.height()));
-    let title = format!("feet: {session}");
-    // The compositor can tell the windows apart, and place each again, by this name.
-    let app_id = format!("feet.{session}");
-    let window = Window::open(&mut conn, registry, &globals, &title, &app_id, size)?;
+    let window = Window::open(&mut conn, registry, &globals, title, app_id, size)?;
 
     let mut clipboard = Clipboard::default();
     let mut seat = Seat::default();
@@ -710,9 +739,11 @@ pub fn run(session: Option<&str>, persist: bool, command: &[OsString]) -> io::Re
         cell_w: font.width() * scale,
         cell_h: font.height() * scale,
     };
-    let wanted = Wanted { session: &session, persist, command };
     let (mut server, started) = client::connect_or_start(&wanted, size)?;
-    if !started && !command.is_empty() {
+    if !started && wanted.tied {
+        return Err(failed(format!("session {session} is already running; the command was not started")));
+    }
+    if !started && !wanted.command.is_empty() {
         eprintln!("feet: session {session} is already running; the command was not started");
     }
     server.tell_server(&ToServer::Hello(proto::VERSION));

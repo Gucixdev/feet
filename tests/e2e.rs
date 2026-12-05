@@ -320,7 +320,7 @@ fn bad_session_names_and_arguments_are_refused() {
             assert_eq!(feet_command(&dirs, args).status.code(), Some(2), "{args:?}");
         }
     }
-    for args in [&[][..], &["nope"], &["run", "--nope"], &["run", "--"], &["list", "x"], &["wipe"]] {
+    for args in [&["-e"][..], &["nope"], &["run", "--nope"], &["run", "--"], &["list", "x"], &["wipe"]] {
         assert_eq!(feet_command(&dirs, args).status.code(), Some(2), "{args:?}");
     }
     assert_eq!(files(&dirs.state), Vec::<std::path::PathBuf>::new());

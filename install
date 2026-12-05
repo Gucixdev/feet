@@ -2,12 +2,13 @@
 # install - build feet with its window and put it into $BINDIR.
 #
 #   ./install            build the release binary and put it at $BINDIR/feet; the one that was there is kept as
-#                        feet.old. Run again with nothing new, it changes nothing.
+#                        feet.old. feet.desktop lists it among the terminals. Run again with nothing new, it
+#                        changes nothing.
 #   ./install rollback   undo the last install: put feet.old back, or take feet away when there was none before.
-#                        The one taken back is kept as feet.rolled-back.
+#                        The one taken back is kept as feet.rolled-back, and so is the entry of a feet taken away.
 #
 # Sessions that are running keep the binary they were started with.
-# Env: BINDIR (default ~/.local/bin), CARGO_TARGET_DIR (default ./target).
+# Env: BINDIR (default ~/.local/bin), CARGO_TARGET_DIR (default ./target), XDG_DATA_HOME (default ~/.local/share).
 set -eu
 
 here=$(cd "$(dirname "$0")" && pwd)
@@ -15,6 +16,7 @@ bindir=${BINDIR:-$HOME/.local/bin}
 dest=$bindir/feet
 old=$dest.old
 aside=$dest.rolled-back
+entry=${XDG_DATA_HOME:-$HOME/.local/share}/applications/feet.desktop
 
 die() {
 	echo "install: $*" >&2
@@ -28,8 +30,27 @@ put() {
 	mv "$bindir/.feet.new" "$dest"
 }
 
+# what menus and settings list as a terminal; an entry that was changed by hand is kept as feet.desktop.old
+list() {
+	mkdir -p "$(dirname "$entry")"
+	text='[Desktop Entry]
+Type=Application
+Name=feet
+GenericName=Terminal
+Comment=Terminal and multiplexer
+Exec=feet
+Icon=utilities-terminal
+Terminal=false
+Categories=System;TerminalEmulator;'
+	if [ -f "$entry" ]; then
+		printf '%s\n' "$text" | cmp -s - "$entry" && return
+		cp -p "$entry" "$entry.old"
+	fi
+	printf '%s\n' "$text" >"$entry"
+}
+
 usage() {
-	sed -n '2,10p' "$0" | sed 's/^# \{0,1\}//'
+	sed -n '2,11p' "$0" | sed 's/^# \{0,1\}//'
 }
 
 [ $# -le 1 ] || die "one word at most (see --help)"
@@ -46,6 +67,7 @@ rollback)
 		echo "restored the previous $dest (the one taken back: $aside)"
 	else
 		mv "$dest" "$aside"
+		[ ! -f "$entry" ] || mv "$entry" "$entry.rolled-back"
 		echo "there was no feet before: moved $dest to $aside"
 	fi
 	;;
@@ -62,11 +84,12 @@ rollback)
 		put "$new"
 		echo "installed $dest"
 	fi
+	list
 	case :$PATH: in
 	*:"$bindir":*) ;;
 	*) echo "note: $bindir is not on PATH" ;;
 	esac
-	echo "start: feet window   (its own window)"
+	echo "start: feet          (its own window, the same as feet window)"
 	echo "       feet attach   (in this terminal)"
 	;;
 *)

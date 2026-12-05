@@ -87,6 +87,31 @@ fn the_window_is_built_and_put_into_the_directory() {
 }
 
 #[test]
+fn feet_is_listed_among_the_terminals_and_taken_off_with_the_last_rollback() {
+    let install = Install::new();
+    let entry = install.dirs.home.join(".local/share/applications/feet.desktop");
+    install.build_makes("one");
+    install.run(&[]);
+    let text = fs::read_to_string(&entry).unwrap();
+    for line in ["[Desktop Entry]", "Exec=feet", "Terminal=false", "Categories=System;TerminalEmulator;"] {
+        assert!(text.lines().any(|l| l == line), "{line} is missing in:\n{text}");
+    }
+    // An entry that went missing is put back, also when the program is installed already.
+    fs::rename(&entry, install.dirs.work.join("moved away")).unwrap();
+    install.run(&[]);
+    assert!(entry.is_file());
+    install.build_makes("two");
+    install.run(&[]);
+    install.run(&["rollback"]);
+    assert!(entry.is_file(), "a feet is still installed");
+    // $XDG_DATA_HOME is where entries go when it is set.
+    let other = install.dirs.work.join("data");
+    let (worked, said) = install.run_with(&[], &[("XDG_DATA_HOME", other.to_str().unwrap())]);
+    assert!(worked, "{said}");
+    assert!(other.join("applications/feet.desktop").is_file());
+}
+
+#[test]
 fn rollback_brings_back_the_one_before() {
     let install = Install::new();
     install.build_makes("one");
@@ -110,6 +135,7 @@ fn rollback_after_the_first_install_takes_feet_away_without_deleting_it() {
     install.run(&[]);
     install.run(&["rollback"]);
     assert_eq!(install.names(), ["feet.rolled-back"]);
+    assert!(!install.dirs.home.join(".local/share/applications/feet.desktop").exists());
     let (worked, said) = install.run_with(&["rollback"], &[]);
     assert!(!worked && said.contains("nothing to roll back"), "{said}");
     assert_eq!(install.names(), ["feet.rolled-back"]);
