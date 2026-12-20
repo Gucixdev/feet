@@ -1,6 +1,6 @@
 # feet
 
-A terminal and multiplexer whose scrollback is still there tomorrow. The plan is in [ARCHITECTURE.md](ARCHITECTURE.md).
+A terminal and multiplexer whose scrollback is still there tomorrow.
 
 A session has panes side by side and one above the other. It runs in a window of its own or inside the terminal you
 already use, you can leave it and come back, and after the power goes the layout, each pane's history and its
@@ -66,7 +66,6 @@ then may be old and may still hold text you cleared afterwards.
 - [docs/use.md](docs/use.md): keys, `-e`, restore under finedesktop, search and control from a script
 - [docs/state.md](docs/state.md): what survives a restart, what clearing erases
 - [docs/limits.md](docs/limits.md): what was measured and what was not, and how to run the tests
-- [ARCHITECTURE.md](ARCHITECTURE.md): the plan
 
 ## Licence
 
